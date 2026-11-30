@@ -172,7 +172,14 @@ class PlanningWorkerService:
         run.provider_output_items = [{"type": "plan", "content": plan.model_dump(mode="json")}]
         run.model_name = used_model_name
         run.provider_response_id = provider_response_id
-        run.safety_identifier_hash = safety_identifier(actor_subject, self._settings)
+        if (
+            self._settings.safety_identifier_salt is not None
+            or self._settings.jwt_secret is not None
+            or used_model_name != "deterministic-fallback"
+        ):
+            run.safety_identifier_hash = safety_identifier(actor_subject, self._settings)
+        else:
+            run.safety_identifier_hash = None
 
         # 6. Complete run and transition work item to PLAN_AWAITING_APPROVAL
         await self._workflow.complete_run_for_worker(

@@ -908,3 +908,55 @@ async def test_patch_worker_marks_failed_on_ai_error_and_allows_retry(
     assert retried_run.status is WorkItemStatus.REVIEW_READY
     assert retried_run.file_patches
     assert "-    return 1 + 1" in retried_run.file_patches[0].unified_diff
+
+
+@pytest.mark.asyncio
+async def test_planning_worker_deterministic_fallback_without_salt(
+    session: AsyncSession,
+) -> None:
+    no_salt_settings = Settings(
+        environment="test",
+        database_url="sqlite+aiosqlite:///:memory:",
+        allow_in_memory_rate_limiter=True,
+        jwt_secret=None,
+        safety_identifier_salt=None,
+        openai_api_key=None,
+        gemini_api_key=None,
+    )
+    workflow = WorkflowService(session)
+    project = await workflow.create_project(
+        ProjectCreate(repository_full_name="acme/nosalt", default_branch="main"),
+        actor_subject="owner-nosalt",
+        correlation_id="corr-nosalt",
+    )
+    await workflow.activate_project_after_github_verification(
+        project.id,
+        actor_subject="owner-nosalt",
+        github_installation_id=42,
+        correlation_id="corr-nosalt",
+    )
+    submission = await workflow.create_work_item(
+        WorkItemCreate(
+            project_id=project.id,
+            kind="bug",
+            title="Offline CI test",
+            description="Verify deterministic fallback succeeds without jwt_secret or salt.",
+        ),
+        actor_subject="owner-nosalt",
+        correlation_id="corr-nosalt",
+    )
+    fake_github = AsyncMock(spec=GitHubClient)
+    fake_github.get_default_branch_commit.return_value = ("main", PINNED_SHA)
+    fake_github.get_repository_tree.return_value = [{"path": "README.md", "type": "blob"}]
+    fake_github.get_file_content.return_value = "# Demo\n"
+
+    run_read = await PlanningWorkerService(
+        session, no_salt_settings, github_client=fake_github
+    ).execute_plan_run(
+        submission.run.id,
+        actor_subject="owner-nosalt",
+        correlation_id="corr-nosalt",
+    )
+    await session.commit()
+    assert run_read.status is WorkItemStatus.PLAN_AWAITING_APPROVAL
+    assert run_read.model_name == "deterministic-fallback"

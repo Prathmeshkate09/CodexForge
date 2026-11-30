@@ -58,6 +58,7 @@ async def test_planning_worker_success(session: AsyncSession) -> None:
         database_url="sqlite+aiosqlite:///:memory:",
         allow_in_memory_rate_limiter=True,
         openai_api_key=None,
+        gemini_api_key=None,
     )
 
     # 1. Setup repository and work item
