@@ -72,6 +72,7 @@ class WorkItemRead(BaseModel):
     kind: WorkItemKind
     status: WorkItemStatus
     failed_ci_url: str | None
+    current_run_id: uuid.UUID | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -159,6 +160,14 @@ class EvidenceBackedPlanRead(BaseModel):
     rollback_notes: list[str] = Field(default_factory=list)
 
 
+class FilePatchRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    path: str
+    unified_diff: str
+    summary: str | None = None
+
+
 class ExecutionRunRead(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -166,6 +175,7 @@ class ExecutionRunRead(BaseModel):
     project_id: uuid.UUID
     work_item: WorkItemRead
     status: WorkItemStatus
+    model_name: str | None = None
     repository_commit_sha: str | None = None
     plan: EvidenceBackedPlanRead | dict[str, object] | None = None
     plan_approval: ApprovalGateRead
@@ -173,6 +183,7 @@ class ExecutionRunRead(BaseModel):
     timeline: list[dict[str, object]] = Field(default_factory=list)
     patch_summary: str | None = None
     changed_paths: list[str] = Field(default_factory=list)
+    file_patches: list[FilePatchRead] = Field(default_factory=list)
     check_evidence: list[dict[str, object]] = Field(default_factory=list)
     pull_request: dict[str, object] | None = None
     created_at: datetime

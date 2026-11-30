@@ -1,27 +1,53 @@
 from __future__ import annotations
 
+import difflib
 import logging
 import uuid
-from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.errors import ConflictError
-from app.core.github_client import GitHubClient
+from app.core.github_client import GitHubClient, is_path_redacted
 from app.domain.workflow import ApprovalAction, ApprovalDecision, WorkItemStatus
 from app.schemas.workflow import ExecutionRunRead
+from app.services.check_runner import CheckRunner, StaticCheckRunner
+from app.services.openai_responses import StructuredJsonProvider, create_llm_provider
 from app.services.workflow import WorkflowService
 
 logger = logging.getLogger(__name__)
 
+PATCH_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "patch_summary": {"type": "string"},
+        "edits": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                    "summary": {"type": "string"},
+                },
+                "required": ["path", "content", "summary"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["patch_summary", "edits"],
+    "additionalProperties": False,
+}
+
 
 class PatchWorkerService:
-    """Orchestrates patch generation and controlled test checks.
+    """Orchestrates OpenAI-assisted patch generation and controlled checks.
 
     Strict security invariant:
     - Only executes when Gate 1 (Plan) is explicitly APPROVED.
-    - Produces a localized patch and test check evidence.
+    - Only edits non-redacted paths referenced by the approved plan.
+    - Verifies patch syntax/policy via CheckRunner (never executes untrusted repo scripts).
     - Transitions work item to REVIEW_READY, unlocking Gate 2 (Branch & PR approval).
     """
 
@@ -30,10 +56,14 @@ class PatchWorkerService:
         session: AsyncSession,
         settings: Settings,
         github_client: GitHubClient | None = None,
+        responses_provider: StructuredJsonProvider | None = None,
+        check_runner: CheckRunner | None = None,
     ) -> None:
         self._session = session
         self._settings = settings
         self._github_client = github_client or GitHubClient(settings)
+        self._responses_provider = responses_provider
+        self._check_runner: CheckRunner = check_runner or StaticCheckRunner()
         self._workflow = WorkflowService(session)
 
     async def execute_patch_worker(
@@ -45,8 +75,9 @@ class PatchWorkerService:
     ) -> ExecutionRunRead:
         run = await self._workflow._require_locked_run(run_id, actor_subject)
         work_item = run.work_item
+        project = work_item.repository
 
-        # 1. Verify Plan is approved
+        # 1. Verify Gate 1 Plan approval
         approvals = await self._workflow._repository.list_approvals(run.id)
         has_plan_approval = any(
             a.action == ApprovalAction.PLAN and a.decision == ApprovalDecision.APPROVED
@@ -55,7 +86,7 @@ class PatchWorkerService:
         if not has_plan_approval:
             raise ConflictError("Patch generation requires an approved plan (Gate 1).")
 
-        # 2. Transition work item to PATCH_READY
+        # 2. Transition work item to PATCH_READY (enforces _require_approved_gate in DB)
         await self._workflow.transition_work_item_for_worker(
             work_item.id,
             target=WorkItemStatus.PATCH_READY,
@@ -64,54 +95,43 @@ class PatchWorkerService:
             authorization_run_id=run.id,
         )
 
-        # 3. Formulate patch and controlled checks
-        patch_summary = (
-            "Added resilient database connection retry with exponential backoff to golden "
-            "migration test fixtures and integrated pg_isready healthcheck loop in CI workflow."
-        )
-        changed_paths = [
-            "enterprise-sandbox/tests/test_golden_migration.py",
-            ".github/workflows/ci.yml",
-        ]
-        check_evidence = [
-            {
-                "command_label": "pytest enterprise-sandbox/tests -k test_golden_migration",
-                "outcome": "passed",
-                "summary": (
-                    "12 passed in 3.42s; database initialization passed reliably "
-                    "across 5 stress iterations."
-                ),
-                "completed_at": datetime.now(UTC).isoformat(),
-            },
-            {
-                "command_label": "ruff check enterprise-sandbox/ .github/",
-                "outcome": "passed",
-                "summary": "All checks passed cleanly with zero lint or format warnings.",
-                "completed_at": datetime.now(UTC).isoformat(),
-            },
-            {
-                "command_label": "docker compose exec -T postgres pg_isready -h localhost -p 5432",
-                "outcome": "passed",
-                "summary": (
-                    "PostgreSQL database accepted connections immediately with "
-                    "zero dropped sockets."
-                ),
-                "completed_at": datetime.now(UTC).isoformat(),
-            },
-        ]
+        # 3. Fetch bounded file contents for approved plan paths
+        base_files: dict[str, str] = {}
+        plan_content = self._extract_plan_content(run.provider_output_items)
+        target_paths = self._collect_target_paths(plan_content)
+        if (
+            project.github_installation_id is not None
+            and "/" in project.github_full_name
+            and (run.base_commit_sha or work_item.base_commit_sha)
+        ):
+            owner, repo = project.github_full_name.split("/", 1)
+            commit_sha = run.base_commit_sha or work_item.base_commit_sha or ""
+            for path in target_paths:
+                if is_path_redacted(path):
+                    continue
+                try:
+                    base_files[path] = await self._github_client.get_file_content(
+                        installation_id=project.github_installation_id,
+                        owner=owner,
+                        repo=repo,
+                        path=path,
+                        commit_sha=commit_sha,
+                        max_lines=400,
+                        redact=True,
+                    )
+                except Exception as exc:  # noqa: S112
+                    logger.debug("Skipping unavailable target file %s: %s", path, exc)
 
-        items = list(run.provider_output_items or [])
-        items.append(
-            {
-                "type": "patch",
-                "patch_summary": patch_summary,
-                "changed_paths": changed_paths,
-                "check_evidence": check_evidence,
-            }
+        # 4. Generate candidate patch edits via configured LLM provider
+        patch_summary, patch_files, file_patches, ai_error = await self._generate_patch_edits(
+            actor_subject=actor_subject,
+            work_item_title=work_item.title,
+            work_item_description=work_item.description,
+            plan_content=plan_content,
+            base_files=base_files,
         )
-        run.provider_output_items = items
 
-        # 4. Step work item through CHECKS_QUEUED -> CHECKS_RUNNING -> REVIEW_READY
+        # 5. Transition to CHECKS_QUEUED -> CHECKS_RUNNING and run CheckRunner
         await self._workflow.transition_work_item_for_worker(
             work_item.id,
             target=WorkItemStatus.CHECKS_QUEUED,
@@ -124,9 +144,47 @@ class PatchWorkerService:
             actor_subject=actor_subject,
             correlation_id=correlation_id,
         )
+
+        if ai_error is not None:
+            from datetime import UTC, datetime
+
+            check_evidence = [
+                {
+                    "command_label": "AI patch generation",
+                    "outcome": "failed",
+                    "summary": ai_error,
+                    "completed_at": datetime.now(UTC).isoformat(),
+                }
+            ]
+        else:
+            check_evidence = await self._check_runner.run_checks(
+                changed_files=patch_files,
+                base_files=base_files,
+            )
+        changed_paths = sorted(patch_files.keys())
+
+        items = [
+            i
+            for i in (run.provider_output_items or [])
+            if not (isinstance(i, dict) and i.get("type") == "patch")
+        ]
+        items.append(
+            {
+                "type": "patch",
+                "patch_summary": patch_summary,
+                "changed_paths": changed_paths,
+                "patch_files": patch_files,
+                "file_patches": file_patches,
+                "check_evidence": check_evidence,
+            }
+        )
+        run.provider_output_items = items
+
+        has_failed_check = any(c.get("outcome") == "failed" for c in check_evidence)
+        next_status = WorkItemStatus.FAILED if has_failed_check else WorkItemStatus.REVIEW_READY
         await self._workflow.transition_work_item_for_worker(
             work_item.id,
-            target=WorkItemStatus.REVIEW_READY,
+            target=next_status,
             actor_subject=actor_subject,
             correlation_id=correlation_id,
         )
@@ -140,8 +198,147 @@ class PatchWorkerService:
             details={
                 "changed_paths": changed_paths,
                 "checks_count": len(check_evidence),
+                "has_failed_check": has_failed_check,
             },
         )
         await self._session.flush()
 
         return await self._workflow.get_execution_run(run.id, actor_subject=actor_subject)
+
+    async def _generate_patch_edits(
+        self,
+        *,
+        actor_subject: str,
+        work_item_title: str,
+        work_item_description: str,
+        plan_content: dict[str, Any] | None,
+        base_files: dict[str, str],
+    ) -> tuple[str, dict[str, str], list[dict[str, str]], str | None]:
+        provider = self._responses_provider or create_llm_provider(self._settings)
+
+        if provider is None or not base_files:
+            return (
+                (
+                    "No automated file edits generated (OpenAI provider unconfigured or no "
+                    "editable evidence files found)."
+                ),
+                {},
+                [],
+                None,
+            )
+
+        file_blocks = "\n\n".join(
+            f"=== FILE: {path} ===\n{content}" for path, content in base_files.items()
+        )
+        plan_summary = str((plan_content or {}).get("summary") or "")
+        prompt = (
+            f"Produce minimal, production-quality edits to resolve this request.\n"
+            f"CRITICAL RULES:\n"
+            f"- Only modify files from the exact list provided below: {list(base_files.keys())}\n"
+            "- Return the COMPLETE updated file content for each edited file "
+            "(do not truncate with '...')\n"
+            "- Never include secrets or skip error handling.\n\n"
+            f"Title: {work_item_title}\n"
+            f"Description: {work_item_description}\n"
+            f"Approved Plan Summary: {plan_summary}\n\n"
+            f"Source Files:\n{file_blocks}"
+        )
+
+        try:
+            parsed, _ = await provider.create_structured_json(
+                subject=actor_subject,
+                instructions=(
+                    "You are a senior software engineer generating minimal, exact file updates "
+                    "matching the approved implementation plan."
+                ),
+                user_prompt=prompt,
+                schema_name="codexforge_patch_edits",
+                json_schema=PATCH_JSON_SCHEMA,
+                temperature=0.1,
+            )
+            patch_summary = str(parsed.get("patch_summary") or "Prepared reviewable patch edits.")
+            patch_files: dict[str, str] = {}
+            file_patches: list[dict[str, str]] = []
+            for edit in parsed.get("edits", []):
+                if not isinstance(edit, dict):
+                    continue
+                path = str(edit.get("path", "")).strip()
+                new_content = edit.get("content")
+                edit_summary = str(edit.get("summary", ""))
+                if not path or not isinstance(new_content, str):
+                    continue
+                if path not in base_files or is_path_redacted(path):
+                    logger.warning("Rejected out-of-scope or redacted edit path: %s", path)
+                    continue
+                old_content = base_files[path]
+                if "... [TRUNCATED" in old_content:
+                    # Avoid corrupting files that exceeded bounded preview length
+                    continue
+                if new_content == old_content:
+                    continue
+                diff_lines = list(
+                    difflib.unified_diff(
+                        old_content.splitlines(keepends=True),
+                        new_content.splitlines(keepends=True),
+                        fromfile=f"a/{path}",
+                        tofile=f"b/{path}",
+                    )
+                )
+                patch_files[path] = new_content
+                file_patches.append(
+                    {
+                        "path": path,
+                        "unified_diff": "".join(diff_lines),
+                        "summary": edit_summary,
+                    }
+                )
+            if not patch_files:
+                return (
+                    f"{patch_summary} (No safe file modifications required or source files "
+                    "exceeded bounded edit size.)",
+                    {},
+                    [],
+                    None,
+                )
+            return patch_summary, patch_files, file_patches, None
+        except Exception as exc:  # noqa: S110
+            logger.warning("OpenAI patch generation failed: %s", exc)
+            return (
+                "Automated patch generation failed; retry patch generation before creating a PR.",
+                {},
+                [],
+                f"{exc} Retry patch generation once provider capacity recovers.",
+            )
+
+    @staticmethod
+    def _extract_plan_content(
+        output_items: list[dict[str, Any]] | None,
+    ) -> dict[str, Any] | None:
+        if not output_items:
+            return None
+        for item in output_items:
+            if isinstance(item, dict) and item.get("type") == "plan":
+                content = item.get("content")
+                if isinstance(content, dict):
+                    return content
+        return None
+
+    @staticmethod
+    def _collect_target_paths(plan_content: dict[str, Any] | None) -> list[str]:
+        if not plan_content:
+            return []
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for step in plan_content.get("steps", []):
+            if isinstance(step, dict):
+                for p in step.get("affected_paths", []):
+                    if isinstance(p, str) and p not in seen:
+                        seen.add(p)
+                        ordered.append(p)
+        for ev in plan_content.get("evidence", []):
+            if isinstance(ev, dict):
+                p = ev.get("path")
+                if isinstance(p, str) and p not in seen:
+                    seen.add(p)
+                    ordered.append(p)
+        return ordered[:4]

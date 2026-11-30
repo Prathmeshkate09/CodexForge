@@ -152,9 +152,18 @@ async def test_generate_plan_api_route(session: AsyncSession) -> None:
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             headers = {"Authorization": "Bearer test-token"}
-            with patch("app.services.planning_worker.GitHubClient") as mock_cls:
+            with (
+                patch("app.services.planning_worker.GitHubClient") as mock_cls,
+                patch(
+                    "app.services.planning_worker.create_llm_provider",
+                    return_value=None,
+                ),
+            ):
                 mock_inst = AsyncMock()
-                mock_inst.get_default_branch_commit.return_value = ("main", DUMMY_COMMIT_SHA)
+                mock_inst.get_default_branch_commit.return_value = (
+                    "main",
+                    DUMMY_COMMIT_SHA,
+                )
                 mock_inst.get_repository_tree.return_value = [
                     {"path": "app/retry.py", "type": "blob", "sha": "4" * 40}
                 ]

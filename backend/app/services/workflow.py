@@ -24,6 +24,7 @@ from app.schemas.workflow import (
     ApprovalGateRead,
     EvidenceBackedPlanRead,
     ExecutionRunRead,
+    FilePatchRead,
     PlanApprovalRequest,
     ProjectCreate,
     ProjectRead,
@@ -84,6 +85,12 @@ class WorkflowService:
             self._project_read(project)
             for project in await self._repository.list_projects(actor_subject)
         ]
+
+    async def get_project(self, project_id: uuid.UUID, *, actor_subject: str) -> ProjectRead:
+        project = await self._repository.get_project(project_id, actor_subject)
+        if project is None:
+            raise NotFoundError("The selected project was not found.")
+        return self._project_read(project)
 
     async def activate_project_after_github_verification(
         self,
@@ -269,7 +276,7 @@ class WorkflowService:
         )
         await self._repository.flush()
         return WorkItemSubmission(
-            work_item=self._work_item_read(work_item),
+            work_item=self._work_item_read(work_item, current_run_id=run.id),
             run=await self._execution_run_read(run, work_item),
         )
 
@@ -371,10 +378,94 @@ class WorkflowService:
     async def list_work_items(
         self, *, actor_subject: str, project_id: uuid.UUID | None
     ) -> list[WorkItemRead]:
-        return [
-            self._work_item_read(item)
-            for item in await self._repository.list_work_items(actor_subject, project_id)
-        ]
+        items = await self._repository.list_work_items(actor_subject, project_id)
+        results: list[WorkItemRead] = []
+        for item in items:
+            current_run = next((r for r in item.runs if r.is_current), None)
+            if current_run is None and item.runs:
+                current_run = max(item.runs, key=lambda r: r.created_at)
+            results.append(
+                self._work_item_read(
+                    item,
+                    current_run_id=current_run.id if current_run is not None else None,
+                )
+            )
+        return results
+
+    async def fail_work_item_run(
+        self,
+        run_id: uuid.UUID,
+        *,
+        actor_subject: str,
+        correlation_id: str,
+        reason: str,
+    ) -> None:
+        """Mark an active run and non-terminal work item failed after an unhandled worker error."""
+        run = await self._require_locked_run(run_id, actor_subject)
+        run.status = RunStatus.FAILED
+        run.result_summary = reason[:1000]
+        if run.work_item.status in {
+            WorkItemStatus.DRAFT,
+            WorkItemStatus.SNAPSHOT_PINNED,
+            WorkItemStatus.PLAN_AWAITING_APPROVAL,
+            WorkItemStatus.PATCH_READY,
+            WorkItemStatus.CHECKS_QUEUED,
+            WorkItemStatus.CHECKS_RUNNING,
+            WorkItemStatus.REVIEW_READY,
+            WorkItemStatus.PR_AWAITING_APPROVAL,
+        }:
+            await self.transition_work_item_for_worker(
+                run.work_item.id,
+                target=WorkItemStatus.FAILED,
+                actor_subject=actor_subject,
+                correlation_id=correlation_id,
+            )
+        self._repository.add_audit_event(
+            actor_subject=actor_subject,
+            action="run.failed",
+            entity_type="run",
+            entity_id=run.id,
+            correlation_id=correlation_id,
+            details={"reason": reason[:500]},
+        )
+        await self._repository.flush()
+
+    async def retry_plan_run(
+        self,
+        run_id: uuid.UUID,
+        *,
+        actor_subject: str,
+        correlation_id: str,
+    ) -> ExecutionRunRead:
+        """Supersede a rejected, failed, or stalled plan attempt and queue a fresh plan run."""
+        run = await self._require_locked_run(run_id, actor_subject)
+        work_item = run.work_item
+        if work_item.status is WorkItemStatus.PLAN_AWAITING_APPROVAL:
+            plan_approval = await self._repository.get_approval(run.id, ApprovalAction.PLAN)
+            if plan_approval is None or plan_approval.decision is not ApprovalDecision.REJECTED:
+                raise ConflictError(
+                    "Only rejected, failed, or stalled draft work items can be retried."
+                )
+        elif work_item.status not in {WorkItemStatus.FAILED, WorkItemStatus.DRAFT}:
+            raise ConflictError(
+                "Only rejected, failed, or stalled draft work items can be retried."
+            )
+
+        if work_item.status is not WorkItemStatus.DRAFT:
+            await self.transition_work_item_for_worker(
+                work_item.id,
+                target=WorkItemStatus.DRAFT,
+                actor_subject=actor_subject,
+                correlation_id=correlation_id,
+            )
+
+        new_run = await self.queue_run_for_worker(
+            work_item.id,
+            stage=RunStage.PLAN,
+            actor_subject=actor_subject,
+            correlation_id=correlation_id,
+        )
+        return await self._execution_run_read(new_run, work_item)
 
     async def get_execution_run(self, run_id: uuid.UUID, *, actor_subject: str) -> ExecutionRunRead:
         run = await self._require_run(run_id, actor_subject)
@@ -820,6 +911,7 @@ class WorkflowService:
         plan_data: EvidenceBackedPlanRead | None = None
         patch_summary: str | None = run.result_summary
         changed_paths: list[str] = []
+        file_patches: list[FilePatchRead] = []
         check_evidence: list[dict[str, object]] = []
         pull_request_ref: dict[str, object] | None = None
 
@@ -839,6 +931,18 @@ class WorkflowService:
                         paths = item.get("changed_paths")
                         if isinstance(paths, list):
                             changed_paths = [str(p) for p in paths]
+                        raw_file_patches = item.get("file_patches")
+                        if isinstance(raw_file_patches, list):
+                            for fp in raw_file_patches:
+                                if isinstance(fp, dict):
+                                    try:
+                                        file_patches.append(FilePatchRead.model_validate(fp))
+                                    except Exception:
+                                        logger.debug(
+                                            "Skipping invalid file patch entry",
+                                            exc_info=True,
+                                        )
+                                        continue
                         checks = item.get("check_evidence")
                         if isinstance(checks, list):
                             check_evidence = [c for c in checks if isinstance(c, dict)]
@@ -850,8 +954,9 @@ class WorkflowService:
         return ExecutionRunRead(
             id=run.id,
             project_id=work_item.repository_id,
-            work_item=self._work_item_read(work_item),
+            work_item=self._work_item_read(work_item, current_run_id=run.id),
             status=work_item.status,
+            model_name=run.model_name,
             repository_commit_sha=run.base_commit_sha or work_item.base_commit_sha,
             plan=plan_data,
             plan_approval=self._approval_gate(
@@ -866,6 +971,7 @@ class WorkflowService:
             timeline=[self._timeline_event(event) for event in events],
             patch_summary=patch_summary,
             changed_paths=changed_paths,
+            file_patches=file_patches,
             check_evidence=check_evidence,
             pull_request=pull_request_ref,
             created_at=run.created_at,
@@ -884,7 +990,9 @@ class WorkflowService:
         )
 
     @staticmethod
-    def _work_item_read(work_item: WorkItem) -> WorkItemRead:
+    def _work_item_read(
+        work_item: WorkItem, *, current_run_id: uuid.UUID | None = None
+    ) -> WorkItemRead:
         return WorkItemRead(
             id=work_item.id,
             project_id=work_item.repository_id,
@@ -893,6 +1001,7 @@ class WorkflowService:
             kind=work_item.kind,
             status=work_item.status,
             failed_ci_url=work_item.failed_ci_url,
+            current_run_id=current_run_id,
             created_at=work_item.created_at,
             updated_at=work_item.updated_at,
         )

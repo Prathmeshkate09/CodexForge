@@ -1,14 +1,26 @@
 import { useState } from "react";
+import { useNavigate } from "react-router-dom";
 
 import type { ExecutionRun } from "../../../shared/api/contracts";
 import { ApprovalBadge } from "../../../shared/ui/status-badge";
 import { formatDateTime, shortSha } from "../../../shared/utils/formatters";
-import { usePlanApproval } from "../hooks";
+import { useGeneratePlan, usePlanApproval, useRetryPlan } from "../hooks";
 
 export function PlanApprovalGate({ run }: { run: ExecutionRun }) {
   const [comment, setComment] = useState("");
+  const navigate = useNavigate();
   const decision = usePlanApproval(run.id);
+  const generateMutation = useGeneratePlan(run.id);
+  const retryMutation = useRetryPlan(run.id);
   const { plan, plan_approval: approval } = run;
+
+  const handleRetryPlan = () => {
+    retryMutation.mutate(undefined, {
+      onSuccess: (nextRun) => {
+        navigate(`/runs/${nextRun.id}`);
+      },
+    });
+  };
 
   if (!plan) {
     return (
@@ -18,9 +30,45 @@ export function PlanApprovalGate({ run }: { run: ExecutionRun }) {
           Repository-evidenced plan
         </h2>
         <p className="mt-3 text-sm leading-6 text-slate-600">
-          CodexForge is still preparing a plan from the pinned repository snapshot. No patch work
-          can start before a plan is available and approved.
+          {run.status === "failed"
+            ? "Plan generation failed before producing an approved plan. You can queue a fresh planning pass below."
+            : "CodexForge is preparing a plan from the pinned repository snapshot. No patch work can start before a plan is available and approved."}
         </p>
+        <div className="mt-4 flex flex-wrap gap-3">
+          {run.status === "failed" ? (
+            <button
+              type="button"
+              className="button-secondary"
+              disabled={retryMutation.isPending}
+              onClick={handleRetryPlan}
+            >
+              {retryMutation.isPending ? "Queuing fresh plan…" : "Regenerate plan"}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="button-secondary"
+              disabled={generateMutation.isPending}
+              onClick={() => generateMutation.mutate()}
+            >
+              {generateMutation.isPending ? "Analyzing repository…" : "Start analysis now"}
+            </button>
+          )}
+        </div>
+        {generateMutation.isError ? (
+          <p className="field-error mt-3" role="alert">
+            {generateMutation.error instanceof Error
+              ? generateMutation.error.message
+              : "Could not start planning analysis."}
+          </p>
+        ) : null}
+        {retryMutation.isError ? (
+          <p className="field-error mt-3" role="alert">
+            {retryMutation.error instanceof Error
+              ? retryMutation.error.message
+              : "Could not regenerate the plan."}
+          </p>
+        ) : null}
       </section>
     );
   }
@@ -154,10 +202,26 @@ export function PlanApprovalGate({ run }: { run: ExecutionRun }) {
           </div>
         </div>
       ) : (
-        <p className="mt-6 text-sm text-slate-600">
-          {approval.status === "approved" ? "Plan approved" : "Plan decision recorded"}
-          {approval.decided_at ? ` on ${formatDateTime(approval.decided_at)}.` : "."}
-        </p>
+        <div className="mt-6 flex flex-wrap items-center justify-between gap-3">
+          <p className="text-sm text-slate-600">
+            {approval.status === "approved"
+              ? "Plan approved"
+              : approval.status === "rejected"
+                ? "Plan changes requested"
+                : "Plan decision recorded"}
+            {approval.decided_at ? ` on ${formatDateTime(approval.decided_at)}.` : "."}
+          </p>
+          {approval.status === "rejected" || run.status === "failed" ? (
+            <button
+              type="button"
+              className="button-secondary"
+              disabled={retryMutation.isPending}
+              onClick={handleRetryPlan}
+            >
+              {retryMutation.isPending ? "Queuing fresh plan…" : "Regenerate plan"}
+            </button>
+          ) : null}
+        </div>
       )}
     </section>
   );

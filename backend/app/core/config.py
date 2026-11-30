@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from functools import lru_cache
 from ipaddress import ip_address
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
@@ -104,7 +104,11 @@ class Settings(BaseSettings):
     allow_in_memory_rate_limiter: bool = False
     cors_allowed_origins: list[str] = Field(default_factory=list)
     openai_api_key: SecretStr | None = None
-    openai_model: str = "gpt-5.6-sol"
+    openai_model: str = "gpt-4o-mini"
+    llm_provider: Literal["auto", "openai", "gemini"] = "auto"
+    gemini_api_key: SecretStr | None = None
+    gemini_model: str = "gemini-3-flash-preview"
+    gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
     safety_identifier_salt: SecretStr | None = None
     github_webhook_secret: SecretStr | None = None
     github_app_id: int | None = None
@@ -127,12 +131,30 @@ class Settings(BaseSettings):
                 return key_path.read_text(encoding="utf-8")
         return None
 
+    @field_validator("openai_api_key", "gemini_api_key", mode="before")
+    @classmethod
+    def empty_secret_to_none(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        if isinstance(value, SecretStr) and not value.get_secret_value().strip():
+            return None
+        return value
+
     @field_validator("jwt_jwks_url")
     @classmethod
     def validate_jwt_jwks_url(cls, value: str | None) -> str | None:
         if value is None or not value.strip():
             return None
         return _validate_jwks_url(value)
+
+    @field_validator("gemini_base_url")
+    @classmethod
+    def validate_gemini_base_url(cls, value: str) -> str:
+        stripped = value.strip()
+        parsed = urlsplit(stripped)
+        if parsed.scheme not in {"https", "http"} or not parsed.netloc:
+            raise ValueError("CODEXFORGE_GEMINI_BASE_URL must be a valid HTTP(S) base URL.")
+        return stripped
 
     @model_validator(mode="after")
     def validate_security_configuration(self) -> Settings:

@@ -80,6 +80,7 @@ class WorkflowRepository:
         query: Select[tuple[WorkItem]] = (
             select(WorkItem)
             .join(WorkItem.repository)
+            .options(selectinload(WorkItem.runs))
             .where(Repository.owner_subject == actor_subject)
             .order_by(WorkItem.created_at.desc())
         )

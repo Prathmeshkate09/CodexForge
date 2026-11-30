@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 
 from app.api.deps import PrincipalDep, SessionDep, get_app_settings
 from app.core.errors import ConflictError, NotFoundError
+from app.core.github_client import GitHubClient
 from app.core.security import verify_development_identity_secret
 from app.schemas.workflow import ProjectCreate, ProjectRead
 from app.services.idempotency import IdempotencyService
@@ -77,3 +78,29 @@ async def verify_project_dev(
     )
     await session.commit()
     return project
+
+
+@router.post("/{project_id}/verify-github", response_model=ProjectRead)
+async def verify_project_github(
+    project_id: uuid.UUID,
+    request: Request,
+    session: SessionDep,
+    principal: PrincipalDep,
+) -> ProjectRead:
+    workflow = WorkflowService(session)
+    project = await workflow.get_project(project_id, actor_subject=principal.subject)
+    if project.connection_status == "revoked":
+        raise ConflictError(
+            "A revoked repository connection cannot be reactivated without a new authorization."
+        )
+    owner, repo = project.repository_full_name.split("/", 1)
+    settings = get_app_settings(request)
+    installation_id = await GitHubClient(settings).get_repository_installation(owner, repo)
+    verified = await workflow.activate_project_after_github_verification(
+        project_id,
+        actor_subject=principal.subject,
+        github_installation_id=installation_id,
+        correlation_id=request.state.correlation_id,
+    )
+    await session.commit()
+    return verified

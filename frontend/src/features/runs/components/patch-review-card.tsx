@@ -1,8 +1,15 @@
 import type { ExecutionRun } from "../../../shared/api/contracts";
+import { useGeneratePatch } from "../hooks";
 
 export function PatchReviewCard({ run }: { run: ExecutionRun }) {
+  const generatePatchMutation = useGeneratePatch(run.id);
+  const canRetryPatch = run.status === "failed" && run.plan_approval.status === "approved";
+  const filePatches = run.file_patches ?? [];
   const hasPatch = Boolean(
-    run.patch_summary || run.changed_paths.length || run.check_evidence.length,
+    run.patch_summary ||
+    run.changed_paths.length ||
+    filePatches.length ||
+    run.check_evidence.length,
   );
 
   return (
@@ -23,7 +30,40 @@ export function PatchReviewCard({ run }: { run: ExecutionRun }) {
             {run.patch_summary ? (
               <p className="mt-2 text-sm leading-6 text-slate-600">{run.patch_summary}</p>
             ) : null}
-            {run.changed_paths.length > 0 ? (
+            {filePatches.length > 0 ? (
+              <div className="mt-4 space-y-4" aria-label="Unified diffs">
+                {filePatches.map((patch) => (
+                  <div
+                    key={patch.path}
+                    className="overflow-hidden rounded-xl border border-slate-200 bg-slate-950"
+                  >
+                    <div className="border-b border-slate-800 bg-slate-900 px-3 py-2">
+                      <p className="font-mono text-xs font-semibold text-slate-100">{patch.path}</p>
+                      {patch.summary ? (
+                        <p className="mt-0.5 text-xs text-slate-400">{patch.summary}</p>
+                      ) : null}
+                    </div>
+                    <pre className="max-h-80 overflow-auto p-3 font-mono text-xs leading-5 text-slate-200">
+                      {patch.unified_diff.split("\n").map((line, index) => {
+                        const lineClass =
+                          line.startsWith("+") && !line.startsWith("+++")
+                            ? "text-emerald-300"
+                            : line.startsWith("-") && !line.startsWith("---")
+                              ? "text-rose-300"
+                              : line.startsWith("@@")
+                                ? "text-sky-300"
+                                : "text-slate-300";
+                        return (
+                          <span key={`${patch.path}-${index}`} className={`block ${lineClass}`}>
+                            {line || " "}
+                          </span>
+                        );
+                      })}
+                    </pre>
+                  </div>
+                ))}
+              </div>
+            ) : run.changed_paths.length > 0 ? (
               <ul className="mt-3 space-y-2" aria-label="Changed files">
                 {run.changed_paths.map((path) => (
                   <li
@@ -34,6 +74,27 @@ export function PatchReviewCard({ run }: { run: ExecutionRun }) {
                   </li>
                 ))}
               </ul>
+            ) : null}
+            {canRetryPatch ? (
+              <div className="mt-4">
+                <button
+                  type="button"
+                  className="button-secondary"
+                  disabled={generatePatchMutation.isPending}
+                  onClick={() => generatePatchMutation.mutate()}
+                >
+                  {generatePatchMutation.isPending
+                    ? "Retrying patch generation…"
+                    : "Retry patch generation"}
+                </button>
+                {generatePatchMutation.isError ? (
+                  <p className="field-error mt-2" role="alert">
+                    {generatePatchMutation.error instanceof Error
+                      ? generatePatchMutation.error.message
+                      : "Patch generation retry failed."}
+                  </p>
+                ) : null}
+              </div>
             ) : null}
           </div>
           <div>

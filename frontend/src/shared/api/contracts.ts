@@ -47,8 +47,11 @@ export interface WorkItem {
   kind: WorkItemKind;
   title: string;
   description: string;
+  status?: RunStatus;
   failed_ci_url?: string | null;
+  current_run_id?: string | null;
   created_at: string;
+  updated_at?: string;
 }
 
 export interface RepositoryEvidence {
@@ -101,11 +104,18 @@ export interface ApprovalGate {
   comment?: string | null;
 }
 
+export interface FilePatch {
+  path: string;
+  unified_diff: string;
+  summary?: string | null;
+}
+
 export interface ExecutionRun {
   id: string;
   project_id: string;
   work_item: WorkItem;
   status: RunStatus;
+  model_name?: string | null;
   repository_commit_sha?: string | null;
   plan?: EvidenceBackedPlan | null;
   plan_approval: ApprovalGate;
@@ -113,6 +123,7 @@ export interface ExecutionRun {
   timeline: TimelineEvent[];
   patch_summary?: string | null;
   changed_paths: string[];
+  file_patches?: FilePatch[];
   check_evidence: CheckEvidence[];
   pull_request?: PullRequestReference | null;
   created_at: string;

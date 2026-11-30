@@ -70,7 +70,7 @@ export function RunDetailPage() {
           </div>
           <RunStatusBadge status={run.status} />
         </div>
-        <dl className="mt-6 grid gap-3 border-t border-slate-100 pt-5 text-sm sm:grid-cols-3">
+        <dl className="mt-6 grid gap-3 border-t border-slate-100 pt-5 text-sm sm:grid-cols-4">
           <div>
             <dt className="text-xs font-medium uppercase tracking-wide text-slate-500">Started</dt>
             <dd className="mt-1 text-slate-800">{formatDateTime(run.created_at)}</dd>
@@ -80,6 +80,10 @@ export function RunDetailPage() {
               Repository snapshot
             </dt>
             <dd className="mt-1 font-mono text-slate-800">{shortSha(run.repository_commit_sha)}</dd>
+          </div>
+          <div>
+            <dt className="text-xs font-medium uppercase tracking-wide text-slate-500">Model</dt>
+            <dd className="mt-1 font-mono text-slate-800">{run.model_name ?? "Pending"}</dd>
           </div>
           <div>
             <dt className="text-xs font-medium uppercase tracking-wide text-slate-500">

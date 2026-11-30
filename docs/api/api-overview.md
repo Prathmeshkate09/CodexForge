@@ -2,7 +2,7 @@
 
 ## Status
 
-The routes in the first table are implemented by the FastAPI service and described by its OpenAPI document. GitHub App callbacks, repository evidence collection, model orchestration, task receivers, artifacts, webhooks, SSE, and GitHub write routes are not implemented and must not be inferred from the user interface.
+The routes in the first table are implemented by the FastAPI service and described by its OpenAPI document. Milestone 2 implements GitHub App installation lookup & webhook verification, repository evidence & failed CI log collection, OpenAI Responses API (`responses.create`) planning and patch generation, in-memory static syntax/policy checking (`StaticCheckRunner`), and Gate 2 constrained branch + Draft PR creation. Ephemeral container test execution, Cloud Tasks dispatch, and SSE streaming remain deferred to Milestone 3.
 
 ## Conventions
 
@@ -22,11 +22,18 @@ The routes in the first table are implemented by the FastAPI service and describ
 | `/api/v1/auth/dev/token` | `POST` | Local-only secret header | Issues a 15-minute development JWT when explicitly enabled. |
 | `/api/v1/projects` | `GET` | Bearer | Lists only projects owned by the caller subject. |
 | `/api/v1/projects` | `POST` | Bearer + idempotency | Registers a repository as `pending`; it does not establish GitHub access. |
-| `/api/v1/work-items` | `GET` | Bearer | Lists only work items whose project belongs to the caller. `project_id` is optional. |
-| `/api/v1/work-items` | `POST` | Bearer + idempotency | Creates a work item only for an `active` verified project and creates its initial plan run. |
-| `/api/v1/runs/{run_id}` | `GET` | Bearer | Returns one caller-owned run, its work item, approval gates, and safe audit timeline. |
-| `/api/v1/runs/{run_id}/plan-approval` | `POST` | Bearer | Records approval/rejection only for a completed, current plan run with immutable evidence. |
-| `/api/v1/runs/{run_id}/pull-request-approval` | `POST` | Bearer | Records the final approval only for a completed, current PR run with immutable evidence. It does not create a branch or PR. |
+| `/api/v1/projects/{project_id}/verify-github` | `POST` | Bearer | Verifies GitHub App installation via GitHub API and activates the project. |
+| `/api/v1/projects/{project_id}/verify-dev` | `POST` | Dev identity + Bearer | Development-only shortcut to mark a pending project active locally. |
+| `/api/v1/webhooks/github` | `POST` | GitHub HMAC SHA-256 | Verifies GitHub App installation/installation_repositories webhook events with delivery deduplication. |
+| `/api/v1/work-items` | `GET` | Bearer | Lists caller-owned work items including current `status` and `current_run_id`. `project_id` is optional. |
+| `/api/v1/work-items` | `POST` | Bearer + idempotency | Creates a work item on an `active` project, queues the initial plan run, and auto-dispatches background planning. |
+| `/api/v1/runs/{run_id}` | `GET` | Bearer | Returns one caller-owned run, `model_name`, plan, unified `file_patches`, `check_evidence`, approval gates, PR link, and audit timeline. |
+| `/api/v1/runs/{run_id}/generate-plan` | `POST` | Bearer | Synchronously triggers or retries evidence collection and plan generation for a queued run. |
+| `/api/v1/runs/{run_id}/retry-plan` | `POST` | Bearer | Supersedes a rejected, failed, or stalled draft run and queues/dispatches a fresh planning run. |
+| `/api/v1/runs/{run_id}/generate-patch` | `POST` | Bearer | Runs OpenAI patch generation and `StaticCheckRunner` after Gate 1 approval. |
+| `/api/v1/runs/{run_id}/plan-approval` | `POST` | Bearer | Records Gate 1 approval/rejection against pinned commit + plan digest and auto-dispatches background patch generation on approval. |
+| `/api/v1/runs/{run_id}/pull-request-approval` | `POST` | Bearer | Records Gate 2 approval against immutable evidence and triggers constrained branch + Draft PR creation on GitHub. |
+| `/api/v1/runs/{run_id}/sync-pr` | `POST` | Bearer | Retries/syncs Draft PR creation after Gate 2 approval. |
 
 ## Approval contract
 
@@ -53,4 +60,4 @@ Resetting a work item or queuing a retry supersedes approval-capable runs. A sta
 
 ## Planned, not exposed
 
-The following contracts remain future work: GitHub App installation callback, signed GitHub webhook, evidence and snapshot APIs, model-run dispatch, controlled check evidence, artifact retrieval, SSE progress, and constrained GitHub branch/draft-PR creation. Each needs an authorization, idempotency, audit, and threat-model review before exposure.
+The following contracts remain future work for Milestone 3+: durable Cloud Tasks worker queues, ephemeral isolated container test execution, private GCS build artifact storage, and real-time SSE run progress streaming.

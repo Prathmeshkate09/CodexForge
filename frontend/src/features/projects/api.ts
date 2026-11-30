@@ -14,3 +14,9 @@ export function createProject(request: CreateProjectRequest): Promise<Project> {
     body: JSON.stringify(request),
   });
 }
+
+export function verifyProjectGitHub(projectId: string): Promise<Project> {
+  return apiFetch<Project>(`/projects/${encodeURIComponent(projectId)}/verify-github`, {
+    method: "POST",
+  });
+}

@@ -4,7 +4,7 @@
 
 CodexForge is an independent developer tool powered by OpenAI APIs. It is intentionally approval-first: analysis, patch generation, and GitHub delivery are distinct stages with server-enforced human decisions. It is not an official OpenAI product, and it never automatically merges, deploys, rotates credentials, changes infrastructure, or executes model-generated shell text.
 
-The current codebase implements the local authenticated workflow foundation: FastAPI JWT verification, subject-scoped data access, PostgreSQL/Alembic persistence, idempotency, audit events, explicit approval recording, and a Firebase-aware React client. It does **not** yet implement GitHub App verification, evidence collection, model invocation, Cloud Tasks dispatch, isolated execution, artifacts, webhooks/SSE, or GitHub writes. Those capabilities must remain disabled until their boundaries are implemented and tested.
+The current codebase implements the Milestone 2 approval-first workflow end to end: FastAPI JWT verification, subject-scoped PostgreSQL/Alembic persistence, idempotency, audit events, GitHub App RS256 authentication, GitHub App installation verification (`POST /projects/{id}/verify-github`) and HMAC webhooks, redacted repository & failed-CI evidence collection, OpenAI Responses API (`OpenAIResponsesProvider`) planning and unified-diff patch generation, `StaticCheckRunner` in-memory syntax/policy validation (with honest `not_run` full test suite reporting), constrained Gate 2 Draft PR creation, and the React workspace client. Ephemeral Cloud Run sandbox container test execution, Cloud Tasks dispatch, private GCS artifact storage, and SSE streaming remain planned for Milestone 3.
 
 ## Target topology
 
@@ -12,22 +12,16 @@ The current codebase implements the local authenticated workflow foundation: Fas
 Browser (Firebase Hosting SPA)
   | Firebase ID token + HTTPS
   v
-FastAPI API (Cloud Run)
+FastAPI API (local container / Cloud Run)
   |- authorization, rate limits, audit, workflow state
-  |- GitHub App boundary (future)
-  |- model orchestration boundary (future)
-  v                 v                 v
-Cloud SQL       Memorystore Redis   Cloud Tasks
-source of truth ephemeral limits    durable dispatch
-                                      |
-                                      v
-                         Controlled worker (future, Cloud Run)
-                           |- redacted evidence / structured model tools
-                           |- isolated patch/check runner
-                           `- private GCS artifacts
-                                      |
-                                      v
-                              GitHub API / OpenAI API
+  |- GitHub App boundary (RS256 JWT + installation tokens + HMAC webhooks)
+  |- OpenAIResponsesProvider boundary (responses.create + structured JSON + fallback)
+  |- BackgroundTasks worker execution -> StaticCheckRunner (in-memory AST/JSON/YAML/policy)
+  v                 v
+PostgreSQL       Redis
+source of truth  ephemeral rate limits
+
+(Milestone 3+ target adds Cloud Tasks -> ephemeral isolated Cloud Run test runner + private GCS artifacts)
 ```
 
 The browser never receives GitHub App, OpenAI, database, Redis, Cloud Tasks, Cloud Storage, or cloud service-account credentials. Firebase web configuration is browser-visible by design, but it is not a server credential and must be restricted by Firebase/Google Cloud configuration.

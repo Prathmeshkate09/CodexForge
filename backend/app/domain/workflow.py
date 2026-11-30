@@ -57,7 +57,11 @@ class ApprovalDecision(StrEnum):
 
 
 ALLOWED_WORK_ITEM_TRANSITIONS: dict[WorkItemStatus, set[WorkItemStatus]] = {
-    WorkItemStatus.DRAFT: {WorkItemStatus.SNAPSHOT_PINNED, WorkItemStatus.CANCELLED},
+    WorkItemStatus.DRAFT: {
+        WorkItemStatus.SNAPSHOT_PINNED,
+        WorkItemStatus.FAILED,
+        WorkItemStatus.CANCELLED,
+    },
     WorkItemStatus.SNAPSHOT_PINNED: {
         WorkItemStatus.PLAN_AWAITING_APPROVAL,
         WorkItemStatus.FAILED,
@@ -66,14 +70,17 @@ ALLOWED_WORK_ITEM_TRANSITIONS: dict[WorkItemStatus, set[WorkItemStatus]] = {
     WorkItemStatus.PLAN_AWAITING_APPROVAL: {
         WorkItemStatus.PATCH_READY,
         WorkItemStatus.DRAFT,
+        WorkItemStatus.FAILED,
         WorkItemStatus.CANCELLED,
     },
     WorkItemStatus.PATCH_READY: {
         WorkItemStatus.CHECKS_QUEUED,
+        WorkItemStatus.FAILED,
         WorkItemStatus.CANCELLED,
     },
     WorkItemStatus.CHECKS_QUEUED: {
         WorkItemStatus.CHECKS_RUNNING,
+        WorkItemStatus.FAILED,
         WorkItemStatus.CANCELLED,
     },
     WorkItemStatus.CHECKS_RUNNING: {
@@ -84,15 +91,21 @@ ALLOWED_WORK_ITEM_TRANSITIONS: dict[WorkItemStatus, set[WorkItemStatus]] = {
     WorkItemStatus.REVIEW_READY: {
         WorkItemStatus.PR_AWAITING_APPROVAL,
         WorkItemStatus.DRAFT,
+        WorkItemStatus.FAILED,
         WorkItemStatus.CANCELLED,
     },
     WorkItemStatus.PR_AWAITING_APPROVAL: {
         WorkItemStatus.COMPLETE,
         WorkItemStatus.DRAFT,
+        WorkItemStatus.FAILED,
         WorkItemStatus.CANCELLED,
     },
     WorkItemStatus.COMPLETE: set(),
-    WorkItemStatus.FAILED: {WorkItemStatus.DRAFT, WorkItemStatus.CANCELLED},
+    WorkItemStatus.FAILED: {
+        WorkItemStatus.DRAFT,
+        WorkItemStatus.PATCH_READY,
+        WorkItemStatus.CANCELLED,
+    },
     WorkItemStatus.CANCELLED: set(),
 }
 

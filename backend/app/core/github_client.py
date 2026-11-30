@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import fnmatch
+import re
 import time
 from typing import Any, cast
 
@@ -15,6 +16,48 @@ from app.core.errors import (
     NotFoundError,
     ServiceUnavailableError,
 )
+
+SECRET_CONTENT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+        ),
+        "[REDACTED_PRIVATE_KEY]",
+    ),
+    (
+        re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b"),
+        "[REDACTED_GITHUB_TOKEN]",
+    ),
+    (
+        re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+        "[REDACTED_GITHUB_TOKEN]",
+    ),
+    (
+        re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b"),
+        "[REDACTED_API_KEY]",
+    ),
+    (
+        re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
+        "[REDACTED_GOOGLE_API_KEY]",
+    ),
+    (
+        re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+        "[REDACTED_AWS_KEY]",
+    ),
+    (
+        re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[A-Za-z0-9._~+/-]+=*"),
+        r"\1[REDACTED_TOKEN]",
+    ),
+)
+
+
+def redact_untrusted_text(content: str) -> str:
+    """Scrubs known secret/token patterns from untrusted repository files and CI logs."""
+    sanitized = content
+    for pattern, replacement in SECRET_CONTENT_PATTERNS:
+        sanitized = pattern.sub(replacement, sanitized)
+    return sanitized
+
 
 REDACTED_PATTERNS: tuple[str, ...] = (
     ".env*",
@@ -225,6 +268,97 @@ class GitHubClient:
                 safe_tree.append(item)
         return safe_tree
 
+    async def get_repository_installation(self, owner: str, repo: str) -> int:
+        """Verifies server-side that the configured GitHub App is installed on owner/repo."""
+        app_jwt = self._get_app_jwt()
+        headers = {
+            "Authorization": f"Bearer {app_jwt}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        url = f"https://api.github.com/repos/{owner}/{repo}/installation"
+        client = self._client or httpx.AsyncClient(timeout=15.0)
+        try:
+            resp = await client.get(url, headers=headers)
+            if resp.status_code == 404:
+                raise NotFoundError(
+                    f"The CodexForge GitHub App is not installed on {owner}/{repo} yet. "
+                    "Install it on GitHub first, then retry verification."
+                )
+            if resp.status_code != 200:
+                raise ServiceUnavailableError(
+                    f"GitHub installation verification failed with status {resp.status_code}."
+                )
+            data = resp.json()
+            installation_id = data.get("id")
+            if not isinstance(installation_id, int):
+                raise ServiceUnavailableError("GitHub returned an invalid installation identifier.")
+            return installation_id
+        finally:
+            if self._client is None:
+                await client.aclose()
+
+    async def get_failed_workflow_logs(
+        self,
+        installation_id: int,
+        owner: str,
+        repo: str,
+        actions_run_id: int,
+        max_lines: int = 100,
+    ) -> str:
+        """Fetches bounded, redacted failing CI job summary and log tail for failed_ci items."""
+        jobs_resp = await self._authed_request(
+            "GET",
+            f"/repos/{owner}/{repo}/actions/runs/{actions_run_id}/jobs",
+            installation_id,
+        )
+        if jobs_resp.status_code != 200:
+            return ""
+        jobs = jobs_resp.json().get("jobs", [])
+        failed_jobs = [j for j in jobs if isinstance(j, dict) and j.get("conclusion") == "failure"]
+        if not failed_jobs:
+            return ""
+
+        target_job = failed_jobs[0]
+        failed_steps = [
+            str(step.get("name"))
+            for step in target_job.get("steps", [])
+            if isinstance(step, dict) and step.get("conclusion") == "failure"
+        ]
+        summary_lines = [
+            f"Failing job: {target_job.get('name', 'unknown')}",
+            f"Failing steps: {', '.join(failed_steps) if failed_steps else 'unknown'}",
+        ]
+        job_id = target_job.get("id")
+        if isinstance(job_id, int):
+            log_resp = await self._authed_request(
+                "GET",
+                f"/repos/{owner}/{repo}/actions/jobs/{job_id}/logs",
+                installation_id,
+            )
+            raw_log_text = ""
+            if log_resp.status_code == 200:
+                raw_log_text = log_resp.text
+            elif log_resp.status_code == 302:
+                redirect_url = log_resp.headers.get("location")
+                if redirect_url and redirect_url.startswith("https://"):
+                    blob_client = self._client or httpx.AsyncClient(
+                        timeout=15.0, follow_redirects=True
+                    )
+                    try:
+                        blob_resp = await blob_client.get(redirect_url)
+                        if blob_resp.status_code == 200:
+                            raw_log_text = blob_resp.text
+                    finally:
+                        if self._client is None:
+                            await blob_client.aclose()
+            if raw_log_text:
+                tail = raw_log_text.splitlines()[-max_lines:]
+                summary_lines.append("Log tail:")
+                summary_lines.extend(tail)
+
+        return redact_untrusted_text("\n".join(summary_lines))
+
     async def get_file_content(
         self,
         installation_id: int,
@@ -233,6 +367,7 @@ class GitHubClient:
         path: str,
         commit_sha: str,
         max_lines: int = 400,
+        redact: bool = True,
     ) -> str:
         """Fetches decoded, redacted, bounded file content."""
         if is_path_redacted(path):
@@ -261,6 +396,9 @@ class GitHubClient:
                 raise ConflictError("Unable to decode file content as UTF-8.") from exc
         else:
             decoded = content_raw
+
+        if redact:
+            decoded = redact_untrusted_text(decoded)
 
         lines = decoded.splitlines()
         if len(lines) > max_lines:

@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, BackgroundTasks, Request
 
-from app.api.deps import PrincipalDep, SessionDep
-from app.core.config import get_settings
+from app.api.deps import PrincipalDep, SessionDep, get_app_settings
 from app.domain.workflow import WorkItemStatus
 from app.schemas.workflow import (
     ExecutionRunRead,
     PlanApprovalRequest,
     PullRequestApprovalRequest,
+)
+from app.services.background import (
+    execute_patch_background,
+    execute_planning_background,
 )
 from app.services.patch_worker import PatchWorkerService
 from app.services.planning_worker import PlanningWorkerService
@@ -33,13 +36,40 @@ async def generate_plan_for_run(
     session: SessionDep,
     principal: PrincipalDep,
 ) -> ExecutionRunRead:
-    worker = PlanningWorkerService(session, get_settings())
+    worker = PlanningWorkerService(session, get_app_settings(request))
     result = await worker.execute_plan_run(
         run_id,
         actor_subject=principal.subject,
         correlation_id=request.state.correlation_id,
     )
     await session.commit()
+    return result
+
+
+@router.post("/{run_id}/retry-plan", response_model=ExecutionRunRead)
+async def retry_plan_for_run(
+    run_id: uuid.UUID,
+    request: Request,
+    session: SessionDep,
+    principal: PrincipalDep,
+    background_tasks: BackgroundTasks,
+) -> ExecutionRunRead:
+    result = await WorkflowService(session).retry_plan_run(
+        run_id,
+        actor_subject=principal.subject,
+        correlation_id=request.state.correlation_id,
+    )
+    await session.commit()
+    database = getattr(request.app.state, "database", None)
+    if database is not None:
+        background_tasks.add_task(
+            execute_planning_background,
+            database,
+            get_app_settings(request),
+            run_id=result.id,
+            actor_subject=principal.subject,
+            correlation_id=request.state.correlation_id,
+        )
     return result
 
 
@@ -50,7 +80,7 @@ async def generate_patch_for_run(
     session: SessionDep,
     principal: PrincipalDep,
 ) -> ExecutionRunRead:
-    worker = PatchWorkerService(session, get_settings())
+    worker = PatchWorkerService(session, get_app_settings(request))
     result = await worker.execute_patch_worker(
         run_id,
         actor_subject=principal.subject,
@@ -67,6 +97,7 @@ async def decide_plan_approval(
     request: Request,
     session: SessionDep,
     principal: PrincipalDep,
+    background_tasks: BackgroundTasks,
 ) -> ExecutionRunRead:
     workflow = WorkflowService(session)
     result = await workflow.record_plan_approval(
@@ -75,14 +106,18 @@ async def decide_plan_approval(
         actor_subject=principal.subject,
         correlation_id=request.state.correlation_id,
     )
-    if payload.decision == "approve":
-        patch_worker = PatchWorkerService(session, get_settings())
-        result = await patch_worker.execute_patch_worker(
-            run_id,
-            actor_subject=principal.subject,
-            correlation_id=request.state.correlation_id,
-        )
     await session.commit()
+    if payload.decision == "approve":
+        database = getattr(request.app.state, "database", None)
+        if database is not None:
+            background_tasks.add_task(
+                execute_patch_background,
+                database,
+                get_app_settings(request),
+                run_id=run_id,
+                actor_subject=principal.subject,
+                correlation_id=request.state.correlation_id,
+            )
     return result
 
 

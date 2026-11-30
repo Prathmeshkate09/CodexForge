@@ -1,11 +1,12 @@
 import { zodResolver } from "@hookform/resolvers/zod";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useForm } from "react-hook-form";
 import { useNavigate } from "react-router-dom";
 
 import { createIdempotencyKey } from "../../../shared/api/client";
 import type { Project } from "../../../shared/api/contracts";
 import { createWorkItem } from "../api";
+import { workItemsQueryKey } from "../hooks";
 import { workItemFormSchema, type WorkItemFormValues } from "../schema";
 
 interface WorkItemFormProps {
@@ -14,6 +15,7 @@ interface WorkItemFormProps {
 
 export function WorkItemForm({ project }: WorkItemFormProps) {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const form = useForm<WorkItemFormValues>({
     resolver: zodResolver(workItemFormSchema),
     defaultValues: {
@@ -27,6 +29,7 @@ export function WorkItemForm({ project }: WorkItemFormProps) {
   const submitMutation = useMutation({
     mutationFn: createWorkItem,
     onSuccess: ({ run }) => {
+      void queryClient.invalidateQueries({ queryKey: workItemsQueryKey(project.id) });
       navigate(`/runs/${run.id}`);
     },
   });

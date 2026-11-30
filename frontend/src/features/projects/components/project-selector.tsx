@@ -1,12 +1,20 @@
 import type { Project } from "../../../shared/api/contracts";
+import { useVerifyProjectGitHub } from "../hooks";
 
 interface ProjectSelectorProps {
   projects: Project[];
   selectedProjectId: string;
   onSelect: (projectId: string) => void;
+  onConnectAnother?: () => void;
 }
 
-export function ProjectSelector({ projects, selectedProjectId, onSelect }: ProjectSelectorProps) {
+export function ProjectSelector({
+  projects,
+  selectedProjectId,
+  onSelect,
+  onConnectAnother,
+}: ProjectSelectorProps) {
+  const verifyMutation = useVerifyProjectGitHub();
   const selectedProject = projects.find((project) => project.id === selectedProjectId);
   const connectionStatus = selectedProject?.connection_status ?? "pending";
   const statusLabel =
@@ -32,6 +40,15 @@ export function ProjectSelector({ projects, selectedProjectId, onSelect }: Proje
             CodexForge can start work only after GitHub App verification marks the selected
             repository active.
           </p>
+          {onConnectAnother ? (
+            <button
+              type="button"
+              className="button-secondary mt-3 text-xs"
+              onClick={onConnectAnother}
+            >
+              Connect another repository
+            </button>
+          ) : null}
         </div>
         <div className="w-full sm:max-w-sm">
           <label className="field-label" htmlFor="project-selector">
@@ -50,9 +67,30 @@ export function ProjectSelector({ projects, selectedProjectId, onSelect }: Proje
               </option>
             ))}
           </select>
-          <p className={`status-badge mt-3 ${statusClass}`} aria-live="polite">
-            {statusLabel}
-          </p>
+          <div className="mt-3 flex flex-wrap items-center gap-3">
+            <p className={`status-badge ${statusClass}`} aria-live="polite">
+              {statusLabel}
+            </p>
+            {selectedProject && connectionStatus === "pending" ? (
+              <button
+                type="button"
+                className="button-secondary text-xs"
+                disabled={verifyMutation.isPending}
+                onClick={() => verifyMutation.mutate(selectedProject.id)}
+              >
+                {verifyMutation.isPending
+                  ? "Verifying GitHub App…"
+                  : "Verify GitHub App connection"}
+              </button>
+            ) : null}
+          </div>
+          {verifyMutation.isError ? (
+            <p className="field-error mt-2" role="alert">
+              {verifyMutation.error instanceof Error
+                ? verifyMutation.error.message
+                : "GitHub App verification failed. Ensure the App is installed on this repository."}
+            </p>
+          ) : null}
         </div>
       </div>
     </div>
