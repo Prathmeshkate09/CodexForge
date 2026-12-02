@@ -57,6 +57,7 @@ class WorkItemCreate(BaseModel):
     kind: WorkItemKind
     failed_ci_url: str | None = Field(default=None, max_length=500)
     base_commit_sha: str | None = Field(default=None, pattern=COMMIT_SHA_PATTERN)
+    target_pr_number: int | None = Field(default=None, ge=1)
     idempotency_key: str | None = Field(default=None, min_length=16, max_length=128)
 
 
@@ -72,6 +73,8 @@ class WorkItemRead(BaseModel):
     kind: WorkItemKind
     status: WorkItemStatus
     failed_ci_url: str | None
+    target_branch: str | None = None
+    target_pr_number: int | None = None
     current_run_id: uuid.UUID | None = None
     created_at: datetime
     updated_at: datetime
@@ -166,6 +169,20 @@ class FilePatchRead(BaseModel):
     path: str
     unified_diff: str
     summary: str | None = None
+
+
+class PullRequestStatusRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pr_number: int
+    url: str
+    branch_name: str
+    state: str
+    draft: bool
+    head_sha: str
+    ci_status: Literal["pending", "success", "failure", "unknown"]
+    failed_ci_url: str | None = None
+    failed_job_name: str | None = None
 
 
 class ExecutionRunRead(BaseModel):

@@ -1,8 +1,10 @@
 import { apiFetch } from "../../shared/api/client";
 import type {
+  CreateWorkItemResponse,
   ExecutionRun,
   PlanApprovalRequest,
   PullRequestApprovalRequest,
+  PullRequestStatus,
 } from "../../shared/api/contracts";
 
 export function getRun(runId: string): Promise<ExecutionRun> {
@@ -23,6 +25,16 @@ export function retryPlan(runId: string): Promise<ExecutionRun> {
 
 export function generatePatch(runId: string): Promise<ExecutionRun> {
   return apiFetch<ExecutionRun>(`/runs/${encodeURIComponent(runId)}/generate-patch`, {
+    method: "POST",
+  });
+}
+
+export function getPullRequestStatus(runId: string): Promise<PullRequestStatus> {
+  return apiFetch<PullRequestStatus>(`/runs/${encodeURIComponent(runId)}/pr-status`);
+}
+
+export function repairPullRequest(runId: string): Promise<CreateWorkItemResponse> {
+  return apiFetch<CreateWorkItemResponse>(`/runs/${encodeURIComponent(runId)}/repair-pr`, {
     method: "POST",
   });
 }

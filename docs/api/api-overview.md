@@ -32,8 +32,10 @@ The routes in the first table are implemented by the FastAPI service and describ
 | `/api/v1/runs/{run_id}/retry-plan` | `POST` | Bearer | Supersedes a rejected, failed, or stalled draft run and queues/dispatches a fresh planning run. |
 | `/api/v1/runs/{run_id}/generate-patch` | `POST` | Bearer | Runs OpenAI patch generation and `StaticCheckRunner` after Gate 1 approval. |
 | `/api/v1/runs/{run_id}/plan-approval` | `POST` | Bearer | Records Gate 1 approval/rejection against pinned commit + plan digest and auto-dispatches background patch generation on approval. |
-| `/api/v1/runs/{run_id}/pull-request-approval` | `POST` | Bearer | Records Gate 2 approval against immutable evidence and triggers constrained branch + Draft PR creation on GitHub. |
-| `/api/v1/runs/{run_id}/sync-pr` | `POST` | Bearer | Retries/syncs Draft PR creation after Gate 2 approval. |
+| `/api/v1/runs/{run_id}/pull-request-approval` | `POST` | Bearer | Records Gate 2 approval against immutable evidence and triggers constrained branch + Draft PR creation (or pushes a repair commit to an existing PR branch) on GitHub. |
+| `/api/v1/runs/{run_id}/sync-pr` | `POST` | Bearer | Retries/syncs Draft PR creation or follow-up PR commit push after Gate 2 approval. |
+| `/api/v1/runs/{run_id}/pr-status` | `GET` | Bearer | Inspects live PR state and latest GitHub Actions workflow check status/failing job summary for a run's Draft PR. |
+| `/api/v1/runs/{run_id}/repair-pr` | `POST` | Bearer | Creates a follow-up repair work item pinned to an open same-repo PR head and queues background planning with failing CI logs. |
 
 ## Approval contract
 

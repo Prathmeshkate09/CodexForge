@@ -177,3 +177,127 @@ test("verifies GitHub App connection, shows recent work items and diffs, and reg
   await page.getByRole("button", { name: "Regenerate plan" }).click();
   await expect(page).toHaveURL(/\/runs\/run-retried$/);
 });
+
+test("displays live PR CI failure status and queues a repair run pinned to the open PR", async ({
+  page,
+}) => {
+  const originalRun = {
+    id: "run-pr-4",
+    project_id: "proj-m2-1",
+    work_item: {
+      id: "wi-pr-4",
+      project_id: "proj-m2-1",
+      kind: "feature",
+      title: "Add format_receipt_line helper",
+      description: "Implement receipt formatter helper.",
+      status: "complete",
+      current_run_id: "run-pr-4",
+      created_at: "2026-12-02T10:00:00Z",
+    },
+    status: "complete",
+    model_name: "gemini-3-flash-preview",
+    repository_commit_sha: "c".repeat(40),
+    plan: null,
+    plan_approval: { status: "approved", decided_at: "2026-12-02T10:01:00Z" },
+    pull_request_approval: { status: "approved", decided_at: "2026-12-02T10:02:00Z" },
+    timeline: [],
+    patch_summary: "Added format_receipt_line helper.",
+    changed_paths: ["src/orders/formatter.py"],
+    file_patches: [],
+    check_evidence: [],
+    pull_request: {
+      number: 4,
+      url: "https://github.com/acme/widgets/pull/4",
+      branch_name: "codexforge/add-formatter",
+      updated_existing_pr: false,
+    },
+    created_at: "2026-12-02T10:00:00Z",
+    updated_at: "2026-12-02T10:03:00Z",
+  };
+
+  const repairRun = {
+    ...originalRun,
+    id: "run-repair-4",
+    work_item: {
+      ...originalRun.work_item,
+      id: "wi-repair-4",
+      kind: "failed_ci",
+      title: "Fix failing CI checks on PR #4",
+      description: "Fix lint failure in tests/test_inventory.py.",
+      status: "draft",
+      current_run_id: "run-repair-4",
+      target_branch: "codexforge/add-formatter",
+      target_pr_number: 4,
+    },
+    status: "draft",
+    plan_approval: { status: "not_required" },
+    pull_request_approval: { status: "not_required" },
+    pull_request: null,
+  };
+
+  await page.route("**/api/v1/**", async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const pathname = url.pathname;
+
+    if (pathname === "/api/v1/runs/run-pr-4" && request.method() === "GET") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(originalRun),
+      });
+      return;
+    }
+
+    if (pathname === "/api/v1/runs/run-pr-4/pr-status" && request.method() === "GET") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          pr_number: 4,
+          url: "https://github.com/acme/widgets/pull/4",
+          branch_name: "codexforge/add-formatter",
+          state: "open",
+          draft: true,
+          head_sha: "c".repeat(40),
+          ci_status: "failure",
+          failed_ci_url: "https://github.com/acme/widgets/actions/runs/46889016344",
+          failed_job_name: "test-and-lint",
+        }),
+      });
+      return;
+    }
+
+    if (pathname === "/api/v1/runs/run-pr-4/repair-pr" && request.method() === "POST") {
+      await route.fulfill({
+        status: 201,
+        contentType: "application/json",
+        body: JSON.stringify({
+          work_item: repairRun.work_item,
+          run: repairRun,
+        }),
+      });
+      return;
+    }
+
+    if (pathname === "/api/v1/runs/run-repair-4" && request.method() === "GET") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(repairRun),
+      });
+      return;
+    }
+
+    await route.fulfill({ status: 404, body: "Not mocked" });
+  });
+
+  await page.goto("/runs/run-pr-4");
+
+  await expect(page.getByText("CI failed")).toBeVisible();
+  await expect(page.getByText("test-and-lint")).toBeVisible();
+  await page.getByRole("button", { name: "Fix failing PR checks" }).click();
+
+  await expect(page).toHaveURL(/\/runs\/run-repair-4$/);
+  await expect(page.getByText(/Targeting open PR #4/)).toBeVisible();
+});

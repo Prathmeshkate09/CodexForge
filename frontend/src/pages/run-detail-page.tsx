@@ -67,6 +67,12 @@ export function RunDetailPage() {
             <p className="mt-3 whitespace-pre-wrap text-sm leading-6 text-slate-600">
               {run.work_item.description}
             </p>
+            {run.work_item.target_pr_number ? (
+              <p className="mt-3 inline-flex items-center rounded-lg bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-900">
+                Targeting open PR #{run.work_item.target_pr_number}
+                {run.work_item.target_branch ? ` (${run.work_item.target_branch})` : ""}
+              </p>
+            ) : null}
           </div>
           <RunStatusBadge status={run.status} />
         </div>

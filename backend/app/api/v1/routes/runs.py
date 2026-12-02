@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, BackgroundTasks, Request
+from fastapi import APIRouter, BackgroundTasks, Request, status
 
 from app.api.deps import PrincipalDep, SessionDep, get_app_settings
 from app.domain.workflow import WorkItemStatus
@@ -10,6 +10,8 @@ from app.schemas.workflow import (
     ExecutionRunRead,
     PlanApprovalRequest,
     PullRequestApprovalRequest,
+    PullRequestStatusRead,
+    WorkItemSubmission,
 )
 from app.services.background import (
     execute_patch_background,
@@ -162,3 +164,43 @@ async def sync_pull_request(
     )
     await session.commit()
     return result
+
+
+@router.get("/{run_id}/pr-status", response_model=PullRequestStatusRead)
+async def get_pull_request_status(
+    run_id: uuid.UUID,
+    session: SessionDep,
+    principal: PrincipalDep,
+) -> PullRequestStatusRead:
+    return await WorkflowService(session).get_pull_request_status_for_run(
+        run_id, actor_subject=principal.subject
+    )
+
+
+@router.post(
+    "/{run_id}/repair-pr", response_model=WorkItemSubmission, status_code=status.HTTP_201_CREATED
+)
+async def repair_pull_request(
+    run_id: uuid.UUID,
+    request: Request,
+    session: SessionDep,
+    principal: PrincipalDep,
+    background_tasks: BackgroundTasks,
+) -> WorkItemSubmission:
+    submission = await WorkflowService(session).create_pr_repair_work_item(
+        run_id,
+        actor_subject=principal.subject,
+        correlation_id=request.state.correlation_id,
+    )
+    await session.commit()
+    database = getattr(request.app.state, "database", None)
+    if database is not None:
+        background_tasks.add_task(
+            execute_planning_background,
+            database,
+            get_app_settings(request),
+            run_id=submission.run.id,
+            actor_subject=principal.subject,
+            correlation_id=request.state.correlation_id,
+        )
+    return submission

@@ -215,6 +215,25 @@ class GitHubClient:
             if self._client is None:
                 await client.aclose()
 
+    async def get_branch_commit(
+        self,
+        installation_id: int,
+        owner: str,
+        repo: str,
+        branch: str,
+    ) -> tuple[str, str]:
+        """Returns (branch, commit_sha) for an explicit branch name."""
+        commit_resp = await self._authed_request(
+            "GET", f"/repos/{owner}/{repo}/commits/{branch}", installation_id
+        )
+        if commit_resp.status_code == 404:
+            raise NotFoundError(f"Branch '{branch}' not found in {owner}/{repo}.")
+        if commit_resp.status_code != 200:
+            raise ServiceUnavailableError(f"Failed to fetch HEAD commit for branch {branch}.")
+        commit_data = commit_resp.json()
+        commit_sha: str = commit_data["sha"]
+        return branch, commit_sha
+
     async def get_default_branch_commit(
         self,
         installation_id: int,
@@ -230,18 +249,97 @@ class GitHubClient:
 
         repo_data = resp.json()
         default_branch: str = repo_data.get("default_branch", "main")
+        return await self.get_branch_commit(installation_id, owner, repo, default_branch)
 
-        commit_resp = await self._authed_request(
-            "GET", f"/repos/{owner}/{repo}/commits/{default_branch}", installation_id
+    async def get_pull_request(
+        self,
+        installation_id: int,
+        owner: str,
+        repo: str,
+        pr_number: int,
+    ) -> dict[str, Any]:
+        """Fetch normalized pull request metadata for ownership and head SHA verification."""
+        resp = await self._authed_request(
+            "GET", f"/repos/{owner}/{repo}/pulls/{pr_number}", installation_id
         )
-        if commit_resp.status_code != 200:
-            raise ServiceUnavailableError(
-                f"Failed to fetch HEAD commit for branch {default_branch}."
-            )
+        if resp.status_code == 404:
+            raise NotFoundError(f"Pull request #{pr_number} was not found on {owner}/{repo}.")
+        if resp.status_code != 200:
+            raise ServiceUnavailableError(f"Failed to fetch pull request #{pr_number} from GitHub.")
+        data = resp.json()
+        raw_head = data.get("head")
+        head: dict[str, Any] = raw_head if isinstance(raw_head, dict) else {}
+        raw_base = data.get("base")
+        base: dict[str, Any] = raw_base if isinstance(raw_base, dict) else {}
+        raw_head_repo = head.get("repo")
+        head_repo: dict[str, Any] = raw_head_repo if isinstance(raw_head_repo, dict) else {}
+        return {
+            "number": int(data["number"]),
+            "url": str(data["html_url"]),
+            "state": str(data.get("state", "unknown")),
+            "draft": bool(data.get("draft", False)),
+            "head_branch": str(head.get("ref", "")),
+            "head_sha": str(head.get("sha", "")),
+            "base_branch": str(base.get("ref", "")),
+            "head_repo_full_name": str(head_repo.get("full_name", "")),
+        }
 
-        commit_data = commit_resp.json()
-        commit_sha: str = commit_data["sha"]
-        return default_branch, commit_sha
+    async def get_latest_workflow_run_for_commit(
+        self,
+        installation_id: int,
+        owner: str,
+        repo: str,
+        *,
+        head_sha: str,
+    ) -> dict[str, Any]:
+        """Inspect GitHub Actions runs for head_sha and return summarized CI status."""
+        resp = await self._authed_request(
+            "GET",
+            f"/repos/{owner}/{repo}/actions/runs",
+            installation_id,
+            params={"head_sha": head_sha, "per_page": 10},
+        )
+        if resp.status_code != 200:
+            return {
+                "ci_status": "unknown",
+                "failed_ci_url": None,
+                "failed_job_name": None,
+                "actions_run_id": None,
+            }
+        runs = resp.json().get("workflow_runs", [])
+        if not isinstance(runs, list) or not runs:
+            return {
+                "ci_status": "unknown",
+                "failed_ci_url": None,
+                "failed_job_name": None,
+                "actions_run_id": None,
+            }
+        for wf in runs:
+            if not isinstance(wf, dict):
+                continue
+            if wf.get("status") != "completed":
+                return {
+                    "ci_status": "pending",
+                    "failed_ci_url": None,
+                    "failed_job_name": None,
+                    "actions_run_id": wf.get("id"),
+                }
+        for wf in runs:
+            if not isinstance(wf, dict):
+                continue
+            if wf.get("conclusion") in {"failure", "timed_out", "cancelled", "action_required"}:
+                return {
+                    "ci_status": "failure",
+                    "failed_ci_url": str(wf.get("html_url", "")) or None,
+                    "failed_job_name": str(wf.get("name", "")) or None,
+                    "actions_run_id": wf.get("id"),
+                }
+        return {
+            "ci_status": "success",
+            "failed_ci_url": None,
+            "failed_job_name": None,
+            "actions_run_id": None,
+        }
 
     async def get_repository_tree(
         self,

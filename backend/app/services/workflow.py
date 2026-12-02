@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import re
 import uuid
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,6 +15,7 @@ from app.domain.workflow import (
     ProjectConnectionStatus,
     RunStage,
     RunStatus,
+    WorkItemKind,
     WorkItemStatus,
     assert_transition_allowed,
 )
@@ -29,6 +30,7 @@ from app.schemas.workflow import (
     ProjectCreate,
     ProjectRead,
     PullRequestApprovalRequest,
+    PullRequestStatusRead,
     WorkItemCreate,
     WorkItemRead,
     WorkItemSubmission,
@@ -248,6 +250,7 @@ class WorkflowService:
             status=WorkItemStatus.DRAFT,
             failed_ci_url=request.failed_ci_url,
             base_commit_sha=request.base_commit_sha,
+            target_pr_number=request.target_pr_number,
         )
         run = WorkRun(
             id=uuid.uuid4(),
@@ -544,10 +547,139 @@ class WorkflowService:
                 actor_subject=actor_subject,
                 correlation_id=correlation_id,
             )
+        except ConflictError:
+            raise
         except Exception as exc:  # noqa: S110
             logger.warning("GitHub PR creation error: %s", exc)
 
         return await self._execution_run_read(run, run.work_item)
+
+    async def get_pull_request_status_for_run(
+        self,
+        run_id: uuid.UUID,
+        *,
+        actor_subject: str,
+        github_client: GitHubClient | None = None,
+    ) -> PullRequestStatusRead:
+        """Inspect live GitHub PR state and CI run status for a run that already opened a PR."""
+        run = await self._require_run(run_id, actor_subject)
+        pr_ref = self._extract_pull_request_ref(run.provider_output_items)
+        if pr_ref is None or not pr_ref.get("number"):
+            raise NotFoundError("This run does not have an associated pull request yet.")
+
+        installation_id, owner, repo = self._resolve_github_context(run.work_item.repository)
+        client = github_client or self._runtime_github_client()
+        pr_info = await client.get_pull_request(
+            installation_id, owner, repo, int(str(pr_ref["number"]))
+        )
+        ci_info = await client.get_latest_workflow_run_for_commit(
+            installation_id,
+            owner,
+            repo,
+            head_sha=str(pr_info["head_sha"]),
+        )
+        raw_ci_status = str(ci_info.get("ci_status", "unknown"))
+        ci_status: Literal["pending", "success", "failure", "unknown"] = (
+            raw_ci_status  # type: ignore[assignment]
+            if raw_ci_status in {"pending", "success", "failure"}
+            else "unknown"
+        )
+        return PullRequestStatusRead(
+            pr_number=int(pr_info["number"]),
+            url=str(pr_info["url"]),
+            branch_name=str(pr_info["head_branch"]),
+            state=str(pr_info["state"]),
+            draft=bool(pr_info["draft"]),
+            head_sha=str(pr_info["head_sha"]),
+            ci_status=ci_status,
+            failed_ci_url=(str(ci_info["failed_ci_url"]) if ci_info.get("failed_ci_url") else None),
+            failed_job_name=(
+                str(ci_info["failed_job_name"]) if ci_info.get("failed_job_name") else None
+            ),
+        )
+
+    async def create_pr_repair_work_item(
+        self,
+        run_id: uuid.UUID,
+        *,
+        actor_subject: str,
+        correlation_id: str,
+        github_client: GitHubClient | None = None,
+    ) -> WorkItemSubmission:
+        """Create a follow-up FAILED_CI work item pinned to an open PR branch and head commit."""
+        source_run = await self._require_run(run_id, actor_subject)
+        project = source_run.work_item.repository
+        if project.connection_status is not ProjectConnectionStatus.ACTIVE:
+            raise ConflictError("Repository connection must be active before repairing a PR.")
+        pr_ref = self._extract_pull_request_ref(source_run.provider_output_items)
+        if pr_ref is None or not pr_ref.get("number"):
+            raise ConflictError("This run has no associated pull request to repair.")
+
+        installation_id, owner, repo = self._resolve_github_context(project)
+        client = github_client or self._runtime_github_client()
+        pr_number = int(str(pr_ref["number"]))
+        pr_info = await client.get_pull_request(installation_id, owner, repo, pr_number)
+        if pr_info["state"] != "open":
+            raise ConflictError(
+                f"Pull request #{pr_number} is {pr_info['state']} and cannot be updated."
+            )
+        if str(pr_info["head_repo_full_name"]).lower() != project.github_full_name.lower():
+            raise ConflictError("Cross-fork pull request repair is not permitted.")
+        head_branch = str(pr_info["head_branch"])
+        if not head_branch or head_branch == project.default_branch:
+            raise ConflictError("Cannot target the repository default branch.")
+
+        head_sha = str(pr_info["head_sha"])
+        ci_info = await client.get_latest_workflow_run_for_commit(
+            installation_id, owner, repo, head_sha=head_sha
+        )
+        failed_ci_url = str(ci_info["failed_ci_url"]) if ci_info.get("failed_ci_url") else None
+        failed_job = str(ci_info["failed_job_name"]) if ci_info.get("failed_job_name") else "CI"
+
+        title = f"Fix failing {failed_job} on PR #{pr_number}: {source_run.work_item.title}"[:280]
+        description = (
+            f"Repair the failing CI checks on open pull request #{pr_number} "
+            f"(branch `{head_branch}`) without opening a duplicate pull request.\n\n"
+            f"Original request context:\n{source_run.work_item.description}"
+        )
+        work_item = WorkItem(
+            id=uuid.uuid4(),
+            repository_id=project.id,
+            title=title,
+            description=description,
+            kind=WorkItemKind.FAILED_CI,
+            status=WorkItemStatus.DRAFT,
+            failed_ci_url=failed_ci_url,
+            base_commit_sha=head_sha,
+            target_branch=head_branch,
+            target_pr_number=pr_number,
+        )
+        new_run = WorkRun(
+            id=uuid.uuid4(),
+            work_item_id=work_item.id,
+            stage=RunStage.PLAN,
+            status=RunStatus.QUEUED,
+            is_current=True,
+            base_commit_sha=head_sha,
+        )
+        self._repository.session.add_all([work_item, new_run])
+        self._repository.add_audit_event(
+            actor_subject=actor_subject,
+            action="work_item.pr_repair_created",
+            entity_type="work_item",
+            entity_id=work_item.id,
+            correlation_id=correlation_id,
+            details={
+                "source_run_id": str(source_run.id),
+                "target_pr_number": pr_number,
+                "target_branch": head_branch,
+            },
+        )
+        await self._repository.flush()
+        return WorkItemSubmission(
+            work_item=self._work_item_read(work_item, current_run_id=new_run.id),
+            run=await self._execution_run_read(new_run, work_item),
+        )
 
     async def sync_github_pull_request_for_run(
         self,
@@ -557,7 +689,7 @@ class WorkflowService:
         correlation_id: str = "github-pr-sync",
         github_client: GitHubClient | None = None,
     ) -> ExecutionRunRead:
-        """Create one constrained branch and draft PR after revalidating Gate 2 approval."""
+        """Create a draft PR or push follow-up commits onto an existing open PR."""
 
         run = await self._require_locked_run(run_id, actor_subject)
         await self._require_approved_gate(
@@ -568,41 +700,58 @@ class WorkflowService:
         )
 
         existing_items = list(run.provider_output_items or [])
-        for item in existing_items:
-            if isinstance(item, dict) and item.get("type") == "pull_request":
-                pr_info = item.get("pull_request")
-                if isinstance(pr_info, dict) and pr_info.get("url") and pr_info.get("number"):
-                    return await self._execution_run_read(run, run.work_item)
+        existing_pr = self._extract_pull_request_ref(existing_items)
+        if existing_pr is not None and existing_pr.get("url") and existing_pr.get("number"):
+            return await self._execution_run_read(run, run.work_item)
 
         project = run.work_item.repository
-        if not project.github_installation_id or "/" not in project.github_full_name:
-            raise ConflictError("Project is not linked to an active GitHub repository.")
-
-        owner, repo = project.github_full_name.split("/", 1)
+        installation_id, owner, repo = self._resolve_github_context(project)
         base_sha = run.base_commit_sha or run.work_item.base_commit_sha
         if not base_sha:
             raise ConflictError("Run does not have a pinned base commit SHA.")
 
-        if github_client is None:
-            from app.core.config import get_settings
-            from app.core.github_client import GitHubClient as RuntimeGitHubClient
-
-            github_client = RuntimeGitHubClient(get_settings())
-
-        branch_name = self._branch_name(run.work_item.title, run.id)
-        await github_client.create_branch(
-            project.github_installation_id,
-            owner,
-            repo,
-            branch_name,
-            base_sha,
-        )
-
+        client = github_client or self._runtime_github_client()
         patch_files = self._extract_patch_files(existing_items)
+        target_pr_number = run.work_item.target_pr_number
+        existing_target_pr: dict[str, Any] | None = None
+
+        if target_pr_number is not None:
+            pr_info = await client.get_pull_request(installation_id, owner, repo, target_pr_number)
+            if pr_info["state"] != "open":
+                raise ConflictError(
+                    f"Pull request #{target_pr_number} is {pr_info['state']} and cannot be updated."
+                )
+            if str(pr_info["head_repo_full_name"]).lower() != project.github_full_name.lower():
+                raise ConflictError("Cross-fork pull request updates are not permitted.")
+            branch_name = str(pr_info["head_branch"])
+            if not branch_name or branch_name == project.default_branch:
+                raise ConflictError(
+                    "Refusing to push repair commits to the repository default branch."
+                )
+            if str(pr_info["head_sha"]).lower() != base_sha.lower():
+                raise ConflictError(
+                    "Pull request branch has newer commits than the approved snapshot; "
+                    "regenerate the plan before pushing."
+                )
+            if not patch_files:
+                raise ConflictError(
+                    "No reviewed file edits were produced to push onto the open pull request."
+                )
+            existing_target_pr = pr_info
+        else:
+            branch_name = self._branch_name(run.work_item.title, run.id)
+            await client.create_branch(
+                installation_id,
+                owner,
+                repo,
+                branch_name,
+                base_sha,
+            )
+
         if patch_files:
             for file_path, file_content in patch_files.items():
-                await github_client.create_or_update_file(
-                    installation_id=project.github_installation_id,
+                await client.create_or_update_file(
+                    installation_id=installation_id,
                     owner=owner,
                     repo=repo,
                     path=file_path,
@@ -628,8 +777,8 @@ class WorkflowService:
                 "recorded this non-destructive audit manifest instead of modifying "
                 "repository source files.\n"
             )
-            await github_client.create_or_update_file(
-                installation_id=project.github_installation_id,
+            await client.create_or_update_file(
+                installation_id=installation_id,
                 owner=owner,
                 repo=repo,
                 path=manifest_path,
@@ -642,24 +791,35 @@ class WorkflowService:
                 "(no workspace code diff bundle was attached to this run)."
             )
 
-        pr_data = await github_client.create_pull_request(
-            installation_id=project.github_installation_id,
-            owner=owner,
-            repo=repo,
-            title=run.work_item.title,
-            body=(
-                f"## CodexForge Draft PR\n\n"
-                f"### Request Context\n{run.work_item.description}\n\n"
-                f"### Immutable Verification\n"
-                f"- Base commit: `{base_sha}`\n"
-                f"- Plan artifact SHA-256: `{run.approval_artifact_sha256}`\n"
-                f"- Gate 2 authorized by: `{actor_subject}`\n\n"
-                f"### Commit Summary\n{changes_note}\n"
-            ),
-            head_branch=branch_name,
-            base_branch=project.default_branch,
-            draft=True,
-        )
+        if existing_target_pr is not None:
+            pr_data: dict[str, object] = {
+                "number": existing_target_pr["number"],
+                "url": existing_target_pr["url"],
+                "branch_name": branch_name,
+                "updated_existing_pr": True,
+            }
+            audit_action = "run.pull_request_updated"
+        else:
+            pr_data = await client.create_pull_request(
+                installation_id=installation_id,
+                owner=owner,
+                repo=repo,
+                title=run.work_item.title,
+                body=(
+                    f"## CodexForge Draft PR\n\n"
+                    f"### Request Context\n{run.work_item.description}\n\n"
+                    f"### Immutable Verification\n"
+                    f"- Base commit: `{base_sha}`\n"
+                    f"- Plan artifact SHA-256: `{run.approval_artifact_sha256}`\n"
+                    f"- Gate 2 authorized by: `{actor_subject}`\n\n"
+                    f"### Commit Summary\n{changes_note}\n"
+                ),
+                head_branch=branch_name,
+                base_branch=project.default_branch,
+                draft=True,
+            )
+            audit_action = "run.pull_request_created"
+
         items = [
             i
             for i in existing_items
@@ -669,7 +829,7 @@ class WorkflowService:
         run.provider_output_items = items
         self._repository.add_audit_event(
             actor_subject=actor_subject,
-            action="run.pull_request_created",
+            action=audit_action,
             entity_type="run",
             entity_id=run.id,
             correlation_id=correlation_id,
@@ -677,11 +837,37 @@ class WorkflowService:
                 "branch_name": branch_name,
                 "pr_number": pr_data.get("number"),
                 "pr_url": pr_data.get("url"),
+                "updated_existing_pr": existing_target_pr is not None,
             },
         )
         await self._repository.flush()
         await self._repository.session.refresh(run)
         return await self._execution_run_read(run, run.work_item)
+
+    @staticmethod
+    def _resolve_github_context(project: Repository) -> tuple[int, str, str]:
+        if not project.github_installation_id or "/" not in project.github_full_name:
+            raise ConflictError("Project is not linked to an active GitHub repository.")
+        owner, repo = project.github_full_name.split("/", 1)
+        return project.github_installation_id, owner, repo
+
+    @staticmethod
+    def _runtime_github_client() -> GitHubClient:
+        from app.core.config import get_settings
+        from app.core.github_client import GitHubClient as RuntimeGitHubClient
+
+        return RuntimeGitHubClient(get_settings())
+
+    @staticmethod
+    def _extract_pull_request_ref(
+        output_items: list[dict[str, object]] | None,
+    ) -> dict[str, object] | None:
+        for item in output_items or []:
+            if isinstance(item, dict) and item.get("type") == "pull_request":
+                pr_info = item.get("pull_request")
+                if isinstance(pr_info, dict):
+                    return pr_info
+        return None
 
     @staticmethod
     def _branch_name(title: str, run_id: uuid.UUID) -> str:
@@ -1001,6 +1187,8 @@ class WorkflowService:
             kind=work_item.kind,
             status=work_item.status,
             failed_ci_url=work_item.failed_ci_url,
+            target_branch=work_item.target_branch,
+            target_pr_number=work_item.target_pr_number,
             current_run_id=current_run_id,
             created_at=work_item.created_at,
             updated_at=work_item.updated_at,

@@ -98,6 +98,8 @@ class WorkItem(TimestampedEntity, Base):
     )
     failed_ci_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     base_commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    target_branch: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    target_pr_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
     repository: Mapped[Repository] = relationship(back_populates="work_items", lazy="raise")
     runs: Mapped[list[WorkRun]] = relationship(back_populates="work_item", lazy="raise")
 

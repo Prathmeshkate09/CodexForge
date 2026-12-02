@@ -107,29 +107,51 @@ class PlanningWorkerService:
             raise ConflictError(f"Malformed repository name '{full_name}'. Expected owner/repo.")
         owner, repo = full_name.split("/", 1)
 
-        # 1. Fetch latest default branch commit to pin snapshot
-        _, pinned_commit_sha = await self._github_client.get_default_branch_commit(
-            installation_id=installation_id,
-            owner=owner,
-            repo=repo,
-        )
+        # 1. Resolve pinned commit SHA (PR head branch or repository default branch)
+        if work_item.target_pr_number is not None:
+            pr_info = await self._github_client.get_pull_request(
+                installation_id=installation_id,
+                owner=owner,
+                repo=repo,
+                pr_number=work_item.target_pr_number,
+            )
+            if pr_info["state"] != "open":
+                raise ConflictError(
+                    f"Pull request #{work_item.target_pr_number} is no longer open."
+                )
+            if pr_info["head_repo_full_name"].lower() != full_name.lower():
+                raise ConflictError("Cross-fork pull request repair is not permitted.")
+            head_branch = str(pr_info["head_branch"])
+            if not head_branch or head_branch == project.default_branch:
+                raise ConflictError("Cannot target the repository default branch.")
+            work_item.target_branch = head_branch
+            pinned_commit_sha = str(pr_info["head_sha"])
+            if work_item.kind is WorkItemKind.FAILED_CI and not work_item.failed_ci_url:
+                ci_info = await self._github_client.get_latest_workflow_run_for_commit(
+                    installation_id=installation_id,
+                    owner=owner,
+                    repo=repo,
+                    head_sha=pinned_commit_sha,
+                )
+                if ci_info.get("failed_ci_url"):
+                    work_item.failed_ci_url = str(ci_info["failed_ci_url"])
+        elif work_item.target_branch:
+            if work_item.target_branch == project.default_branch:
+                raise ConflictError("Target branch cannot match the repository default branch.")
+            _, pinned_commit_sha = await self._github_client.get_branch_commit(
+                installation_id=installation_id,
+                owner=owner,
+                repo=repo,
+                branch=work_item.target_branch,
+            )
+        else:
+            _, pinned_commit_sha = await self._github_client.get_default_branch_commit(
+                installation_id=installation_id,
+                owner=owner,
+                repo=repo,
+            )
 
-        # 2. Collect safe repository evidence and bounded snippets
-        tree = await self._github_client.get_repository_tree(
-            installation_id=installation_id,
-            owner=owner,
-            repo=repo,
-            commit_sha=pinned_commit_sha,
-        )
-        evidence_items, evidence_snippets = await self._collect_evidence(
-            installation_id=installation_id,
-            owner=owner,
-            repo=repo,
-            commit_sha=pinned_commit_sha,
-            tree=tree,
-            work_item=work_item,
-        )
-
+        # 2. Fetch failing CI logs (if any) so evidence selection prioritizes failing files
         ci_failure_context = ""
         if work_item.kind is WorkItemKind.FAILED_CI and work_item.failed_ci_url:
             match = ACTIONS_RUN_URL_PATTERN.match(work_item.failed_ci_url.strip())
@@ -149,6 +171,23 @@ class PlanningWorkerService:
                         )
                     except Exception as exc:  # noqa: S110
                         logger.debug("Unable to fetch failed CI logs: %s", exc)
+
+        # 3. Collect safe repository evidence and bounded snippets
+        tree = await self._github_client.get_repository_tree(
+            installation_id=installation_id,
+            owner=owner,
+            repo=repo,
+            commit_sha=pinned_commit_sha,
+        )
+        evidence_items, evidence_snippets = await self._collect_evidence(
+            installation_id=installation_id,
+            owner=owner,
+            repo=repo,
+            commit_sha=pinned_commit_sha,
+            tree=tree,
+            work_item=work_item,
+            extra_query_text=ci_failure_context,
+        )
 
         # 3. Synthesize evidence-backed plan via shared OpenAIResponsesProvider (or fallback)
         plan, used_model_name, provider_response_id = await self._generate_plan(
@@ -232,8 +271,9 @@ class PlanningWorkerService:
         commit_sha: str,
         tree: list[dict[str, Any]],
         work_item: WorkItem,
+        extra_query_text: str = "",
     ) -> tuple[list[RepositoryEvidenceRead], dict[str, str]]:
-        query_text = f"{work_item.title} {work_item.description}".lower()
+        query_text = f"{work_item.title} {work_item.description} {extra_query_text}".lower()
         keywords = set(re.findall(r"[a-z0-9_.-]+", query_text))
 
         candidates: list[tuple[int, str]] = []

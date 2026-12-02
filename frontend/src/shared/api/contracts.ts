@@ -49,6 +49,8 @@ export interface WorkItem {
   description: string;
   status?: RunStatus;
   failed_ci_url?: string | null;
+  target_branch?: string | null;
+  target_pr_number?: number | null;
   current_run_id?: string | null;
   created_at: string;
   updated_at?: string;
@@ -96,6 +98,19 @@ export interface PullRequestReference {
   number: number;
   url: string;
   branch_name: string;
+  updated_existing_pr?: boolean;
+}
+
+export interface PullRequestStatus {
+  pr_number: number;
+  url: string;
+  branch_name: string;
+  state: string;
+  draft: boolean;
+  head_sha: string;
+  ci_status: "pending" | "success" | "failure" | "unknown";
+  failed_ci_url?: string | null;
+  failed_job_name?: string | null;
 }
 
 export interface ApprovalGate {
