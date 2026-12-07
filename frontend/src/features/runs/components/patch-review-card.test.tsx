@@ -102,4 +102,35 @@ describe("PatchReviewCard", () => {
 
     expect(screen.getByRole("button", { name: "Retry patch generation" })).toBeInTheDocument();
   });
+
+  it("renders running banner and multiline sandbox check failure output", () => {
+    renderWithQueryClient(
+      <PatchReviewCard
+        run={buildRun({
+          status: "checks_running",
+          check_evidence: [
+            {
+              command_label: "Sandbox Ruff lint",
+              outcome: "passed",
+              summary: "All checks passed!",
+              completed_at: "2026-12-02T10:02:00Z",
+            },
+            {
+              command_label: "Sandbox Pytest suite",
+              outcome: "failed",
+              summary: "FAILED tests/test_calc.py::test_add\nAssertionError: assert -1 == 5",
+              completed_at: "2026-12-02T10:02:05Z",
+            },
+          ],
+        })}
+      />,
+    );
+
+    expect(
+      screen.getByText("Running isolated lint and test checks in sandbox…"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Sandbox Ruff lint")).toBeInTheDocument();
+    expect(screen.getByText("Sandbox Pytest suite")).toBeInTheDocument();
+    expect(screen.getByText(/AssertionError: assert -1 == 5/)).toBeInTheDocument();
+  });
 });

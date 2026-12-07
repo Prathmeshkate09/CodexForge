@@ -97,60 +97,105 @@ class JwtVerifier:
         raise AuthorizationError("The bearer token uses an unsupported signing configuration.")
 
     async def _decode_with_jwks(self, token: str, header: dict[str, Any]) -> dict[str, Any]:
-        kid = header.get("kid")
-        if not isinstance(kid, str) or not kid:
-            raise AuthorizationError("The bearer token is missing a key identifier.")
         jwks_url = self._settings.jwt_jwks_url
         if jwks_url is None:
             raise AuthorizationError("JWKS validation is not configured.")
-        jwks = await self._fetch_jwks(jwks_url)
-        keys = jwks.get("keys")
-        if not isinstance(keys, list):
-            raise AuthorizationError("The configured JWKS response is invalid.")
-        matching_key = next(
-            (key for key in keys if isinstance(key, dict) and key.get("kid") == kid),
-            None,
+        return await decode_rs256_with_jwks(
+            token,
+            header=header,
+            jwks_url=jwks_url,
+            audience=self._settings.jwt_audience,
+            issuers=(self._settings.jwt_issuer,),
+            leeway_seconds=self._settings.jwt_clock_skew_seconds,
+            require_claims=["exp", "iat", "sub", "aud", "iss"],
+            fetch_jwks=self._fetch_jwks,
         )
-        if matching_key is None:
-            raise AuthorizationError("The bearer token signing key is unknown.")
-        try:
-            public_key = cast(
-                RSAPublicKey,
-                jwt.algorithms.RSAAlgorithm.from_jwk(json.dumps(matching_key)),
-            )
-            return jwt.decode(
-                token,
-                public_key,
-                algorithms=["RS256"],
-                audience=self._settings.jwt_audience,
-                issuer=self._settings.jwt_issuer,
-                leeway=self._settings.jwt_clock_skew_seconds,
-                options={"require": ["exp", "iat", "sub", "aud", "iss"]},
-            )
-        except jwt.PyJWTError as exc:
-            raise AuthorizationError("The bearer token is invalid or expired.") from exc
 
     @classmethod
     async def _fetch_jwks(cls, jwks_url: str) -> dict[str, Any]:
-        cached = cls._jwks_cache.get(jwks_url)
-        now = time.monotonic()
-        if cached is not None and cached[0] > now:
-            return cached[1]
-        try:
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(5.0),
-                follow_redirects=False,
-                trust_env=False,
-            ) as client:
-                response = await client.get(jwks_url, headers={"Accept": "application/json"})
-                response.raise_for_status()
-                payload = response.json()
-        except (httpx.HTTPError, ValueError) as exc:
-            raise AuthorizationError("The identity provider signing keys are unavailable.") from exc
-        if not isinstance(payload, dict):
-            raise AuthorizationError("The configured JWKS response is invalid.")
-        cls._jwks_cache[jwks_url] = (now + 300, payload)
-        return payload
+        return await fetch_jwks_cached(jwks_url, cache=cls._jwks_cache)
+
+
+async def fetch_jwks_cached(
+    jwks_url: str,
+    *,
+    cache: dict[str, tuple[float, dict[str, Any]]],
+    ttl_seconds: float = 300.0,
+) -> dict[str, Any]:
+    """Fetch and cache OIDC JWKS JSON keys without reading proxy env vars."""
+
+    cached = cache.get(jwks_url)
+    now = time.monotonic()
+    if cached is not None and cached[0] > now:
+        return cached[1]
+    try:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(5.0),
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
+            response = await client.get(jwks_url, headers={"Accept": "application/json"})
+            response.raise_for_status()
+            payload = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise AuthorizationError("The identity provider signing keys are unavailable.") from exc
+    if not isinstance(payload, dict):
+        raise AuthorizationError("The configured JWKS response is invalid.")
+    cache[jwks_url] = (now + ttl_seconds, payload)
+    return payload
+
+
+async def decode_rs256_with_jwks(
+    token: str,
+    *,
+    header: dict[str, Any],
+    jwks_url: str,
+    audience: str,
+    issuers: tuple[str, ...],
+    leeway_seconds: int = 30,
+    require_claims: list[str] | None = None,
+    fetch_jwks: Any = None,
+) -> dict[str, Any]:
+    """Decode and validate an RS256 JWT against a JWKS endpoint."""
+
+    kid = header.get("kid")
+    if not isinstance(kid, str) or not kid:
+        raise AuthorizationError("The bearer token is missing a key identifier.")
+    jwks = (
+        await fetch_jwks(jwks_url)
+        if fetch_jwks is not None
+        else await fetch_jwks_cached(jwks_url, cache=JwtVerifier._jwks_cache)
+    )
+    keys = jwks.get("keys")
+    if not isinstance(keys, list):
+        raise AuthorizationError("The configured JWKS response is invalid.")
+    matching_key = next(
+        (key for key in keys if isinstance(key, dict) and key.get("kid") == kid),
+        None,
+    )
+    if matching_key is None:
+        raise AuthorizationError("The bearer token signing key is unknown.")
+    try:
+        public_key = cast(
+            RSAPublicKey,
+            jwt.algorithms.RSAAlgorithm.from_jwk(json.dumps(matching_key)),
+        )
+        payload = jwt.decode(
+            token,
+            public_key,
+            algorithms=["RS256"],
+            audience=audience,
+            leeway=leeway_seconds,
+            options={
+                "require": require_claims or ["exp", "iat", "aud", "iss"],
+                "verify_iss": False,
+            },
+        )
+    except jwt.PyJWTError as exc:
+        raise AuthorizationError("The bearer token is invalid or expired.") from exc
+    if payload.get("iss") not in issuers:
+        raise AuthorizationError("The bearer token issuer is invalid.")
+    return payload
 
 
 def issue_development_token(

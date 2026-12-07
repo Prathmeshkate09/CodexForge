@@ -16,9 +16,12 @@ Ensure that command prints the path to your local `CodexForge` checkout.
 | Container | Purpose | Stays running? |
 | --- | --- | --- |
 | `codexforge-postgres` | PostgreSQL 16 application database | Yes |
-| `codexforge-redis` | Redis cache and rate-limit coordination | Yes |
+| `codexforge-redis` | Redis cache, rate limits, and Redis Streams job queue | Yes |
 | `codexforge-migrate` | Applies reviewed Alembic migrations | Stops successfully after each required run |
-| `codexforge-backend` | FastAPI API | Yes |
+| `codexforge-sandbox-image` | Builds `codexforge-sandbox:local` toolchain image | Stops successfully after ensuring image exists |
+| `codexforge-sandbox-runner` | Internal isolated runner spawning air-gapped `--network=none` check containers | Yes |
+| `codexforge-worker` | Dedicated queue consumer running planning, patching, and sandbox checks | Yes |
+| `codexforge-backend` | FastAPI API (no Docker socket; dispatches jobs via Redis) | Yes |
 | `codexforge-frontend` | Nginx-served React application and `/api/` proxy | Yes |
 
 ```text
@@ -30,9 +33,15 @@ codexforge-frontend (Nginx)
           v
 codexforge-backend (FastAPI) ----> codexforge-postgres (persistent data)
           |
-          +-------------------------> codexforge-redis (persistent cache data)
+          +-------------------------> codexforge-redis (rate limits + job stream)
+                                            ^
+                                            |
+                                      codexforge-worker ---> codexforge-sandbox-runner (internal network)
+                                                                      |
+                                                                      v
+                                                            codexforge-sandbox:local (--network=none)
 
-All containers communicate only on codexforge-network.
+API/Postgres/Redis communicate on codexforge-network; worker <-> sandbox-runner uses internal-only codexforge-sandbox-network.
 ```
 
 ## Isolation and persistence

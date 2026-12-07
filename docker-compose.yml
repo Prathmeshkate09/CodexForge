@@ -10,6 +10,7 @@ x-backend-environment: &backend-environment
   CODEXFORGE_ENVIRONMENT: development
   CODEXFORGE_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-codexforge}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-codexforge}
   CODEXFORGE_REDIS_URL: redis://redis:6379/0
+  CODEXFORGE_QUEUE_BACKEND: redis
   CODEXFORGE_JWT_SECRET: ${CODEXFORGE_JWT_SECRET:?Set CODEXFORGE_JWT_SECRET in .env}
   CODEXFORGE_ALLOW_DEV_IDENTITY: ${CODEXFORGE_ALLOW_DEV_IDENTITY:-false}
   CODEXFORGE_DEV_IDENTITY_SECRET: ${CODEXFORGE_DEV_IDENTITY_SECRET:-}
@@ -26,6 +27,7 @@ x-backend-environment: &backend-environment
   CODEXFORGE_GITHUB_APP_ID: ${CODEXFORGE_GITHUB_APP_ID:-}
   CODEXFORGE_GITHUB_PRIVATE_KEY: ${CODEXFORGE_GITHUB_PRIVATE_KEY:-}
   CODEXFORGE_GITHUB_PRIVATE_KEY_PATH: ${CODEXFORGE_GITHUB_PRIVATE_KEY_PATH:-}
+  CODEXFORGE_SANDBOX_RUNNER_SHARED_SECRET: ${CODEXFORGE_SANDBOX_RUNNER_SHARED_SECRET:-codexforge-local-sandbox-token}
 
 services:
   postgres:
@@ -79,7 +81,9 @@ services:
     image: codexforge-backend:local
     build: *backend-build
     restart: unless-stopped
-    environment: *backend-environment
+    environment:
+      <<: *backend-environment
+      CODEXFORGE_CHECK_RUNNER_MODE: static
     ports:
       - "127.0.0.1:${CODEXFORGE_API_PORT:-8000}:8000"
     depends_on:
@@ -89,6 +93,68 @@ services:
         condition: service_healthy
     networks:
       - codexforge_network
+
+  sandbox-image:
+    container_name: codexforge-sandbox-image
+    image: codexforge-sandbox:local
+    build:
+      context: .
+      dockerfile: docker/sandbox.Dockerfile
+    restart: "no"
+    command: ["python", "-c", "pass"]
+
+  sandbox-runner:
+    container_name: codexforge-sandbox-runner
+    image: codexforge-sandbox-runner:local
+    build:
+      context: .
+      dockerfile: docker/sandbox-runner.Dockerfile
+    restart: unless-stopped
+    environment:
+      SANDBOX_IMAGE: codexforge-sandbox:local
+      SANDBOX_RUNNER_SHARED_SECRET: ${CODEXFORGE_SANDBOX_RUNNER_SHARED_SECRET:-codexforge-local-sandbox-token}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      sandbox-image:
+        condition: service_completed_successfully
+    networks:
+      - codexforge_sandbox_network
+
+  worker:
+    container_name: codexforge-worker
+    image: codexforge-backend:local
+    build: *backend-build
+    restart: unless-stopped
+    command: ["uv", "run", "--no-sync", "python", "-m", "app.worker_main"]
+    environment:
+      <<: *backend-environment
+      CODEXFORGE_CHECK_RUNNER_MODE: ${CODEXFORGE_CHECK_RUNNER_MODE:-sandbox}
+      CODEXFORGE_SANDBOX_RUNNER_URL: http://sandbox-runner:8090
+      CODEXFORGE_SANDBOX_TIMEOUT_SECONDS: ${CODEXFORGE_SANDBOX_TIMEOUT_SECONDS:-60}
+      CODEXFORGE_SANDBOX_AUTO_REPAIR_ATTEMPTS: ${CODEXFORGE_SANDBOX_AUTO_REPAIR_ATTEMPTS:-1}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os, tempfile, time; p = os.path.join(tempfile.gettempdir(), 'codexforge-worker-healthy'); assert time.time() - os.path.getmtime(p) < 30",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      sandbox-runner:
+        condition: service_healthy
+    networks:
+      - codexforge_network
+      - codexforge_sandbox_network
 
   frontend:
     container_name: codexforge-frontend
@@ -126,3 +192,7 @@ networks:
   codexforge_network:
     name: codexforge-network
     driver: bridge
+  codexforge_sandbox_network:
+    name: codexforge-sandbox-network
+    driver: bridge
+    internal: true

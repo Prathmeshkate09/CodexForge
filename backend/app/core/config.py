@@ -114,6 +114,23 @@ class Settings(BaseSettings):
     github_app_id: int | None = None
     github_private_key: SecretStr | None = None
     github_private_key_path: str | None = None
+    queue_backend: Literal["inline", "redis", "cloud_tasks"] = "inline"
+    redis_job_stream: str = "codexforge:jobs:stream"
+    redis_job_group: str = "codexforge-workers"
+    redis_job_dlq_stream: str = "codexforge:jobs:dlq"
+    job_claim_idle_ms: int = Field(default=120_000, ge=5_000, le=900_000)
+    job_max_attempts: int = Field(default=3, ge=1, le=10)
+    enable_worker_receiver: bool = False
+    cloud_tasks_queue_path: str | None = None
+    cloud_tasks_worker_url: str | None = None
+    task_invoker_email: str | None = None
+    task_oidc_audience: str | None = None
+    task_oidc_jwks_url: str = "https://www.googleapis.com/oauth2/v3/certs"
+    check_runner_mode: Literal["static", "sandbox"] = "static"
+    sandbox_runner_url: str | None = None
+    sandbox_runner_shared_secret: SecretStr | None = None
+    sandbox_timeout_seconds: int = Field(default=60, ge=5, le=300)
+    sandbox_auto_repair_attempts: int = Field(default=1, ge=0, le=2)
 
     def get_github_private_key_pem(self) -> str | None:
         if self.github_private_key is not None:
@@ -131,7 +148,12 @@ class Settings(BaseSettings):
                 return key_path.read_text(encoding="utf-8")
         return None
 
-    @field_validator("openai_api_key", "gemini_api_key", mode="before")
+    @field_validator(
+        "openai_api_key",
+        "gemini_api_key",
+        "sandbox_runner_shared_secret",
+        mode="before",
+    )
     @classmethod
     def empty_secret_to_none(cls, value: Any) -> Any:
         if isinstance(value, str) and not value.strip():
@@ -140,11 +162,31 @@ class Settings(BaseSettings):
             return None
         return value
 
+    @field_validator(
+        "cloud_tasks_queue_path",
+        "cloud_tasks_worker_url",
+        "task_invoker_email",
+        "task_oidc_audience",
+        "sandbox_runner_url",
+        mode="before",
+    )
+    @classmethod
+    def empty_optional_string_to_none(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
     @field_validator("jwt_jwks_url")
     @classmethod
     def validate_jwt_jwks_url(cls, value: str | None) -> str | None:
         if value is None or not value.strip():
             return None
+        return _validate_jwks_url(value)
+
+    @field_validator("task_oidc_jwks_url")
+    @classmethod
+    def validate_task_oidc_jwks_url(cls, value: str) -> str:
         return _validate_jwks_url(value)
 
     @field_validator("gemini_base_url")
@@ -155,6 +197,16 @@ class Settings(BaseSettings):
         if parsed.scheme not in {"https", "http"} or not parsed.netloc:
             raise ValueError("CODEXFORGE_GEMINI_BASE_URL must be a valid HTTP(S) base URL.")
         return stripped
+
+    @field_validator("sandbox_runner_url", "cloud_tasks_worker_url")
+    @classmethod
+    def validate_service_http_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        parsed = urlsplit(value)
+        if parsed.scheme not in {"https", "http"} or not parsed.netloc:
+            raise ValueError("Configured service URL must use HTTP(S) with a hostname.")
+        return value.rstrip("/")
 
     @model_validator(mode="after")
     def validate_security_configuration(self) -> Settings:
@@ -203,6 +255,27 @@ class Settings(BaseSettings):
                         f"{_MINIMUM_DEVELOPMENT_SECRET_LENGTH} characters when "
                         "development identity is enabled"
                     )
+        if self.check_runner_mode == "sandbox" and self.sandbox_runner_url is None:
+            raise ValueError(
+                "CODEXFORGE_SANDBOX_RUNNER_URL is required when check_runner_mode is 'sandbox'."
+            )
+        if self.queue_backend == "cloud_tasks":
+            if (
+                self.cloud_tasks_queue_path is None
+                or self.cloud_tasks_worker_url is None
+                or self.task_invoker_email is None
+            ):
+                raise ValueError(
+                    "CODEXFORGE_CLOUD_TASKS_QUEUE_PATH, CODEXFORGE_CLOUD_TASKS_WORKER_URL, and "
+                    "CODEXFORGE_TASK_INVOKER_EMAIL are required when queue_backend is "
+                    "'cloud_tasks'."
+                )
+        if self.enable_worker_receiver:
+            if self.task_invoker_email is None or self.task_oidc_audience is None:
+                raise ValueError(
+                    "CODEXFORGE_TASK_INVOKER_EMAIL and CODEXFORGE_TASK_OIDC_AUDIENCE are "
+                    "required when CODEXFORGE_ENABLE_WORKER_RECEIVER is enabled."
+                )
         return self
 
     @property

@@ -36,6 +36,7 @@ The routes in the first table are implemented by the FastAPI service and describ
 | `/api/v1/runs/{run_id}/sync-pr` | `POST` | Bearer | Retries/syncs Draft PR creation or follow-up PR commit push after Gate 2 approval. |
 | `/api/v1/runs/{run_id}/pr-status` | `GET` | Bearer | Inspects live PR state and latest GitHub Actions workflow check status/failing job summary for a run's Draft PR. |
 | `/api/v1/runs/{run_id}/repair-pr` | `POST` | Bearer | Creates a follow-up repair work item pinned to an open same-repo PR head and queues background planning with failing CI logs. |
+| `/internal/tasks/execute` | `POST` | Cloud Tasks OIDC | Mounted only when `CODEXFORGE_ENABLE_WORKER_RECEIVER=true`; executes idempotent plan/patch tasks for authenticated Cloud Tasks invoker tokens. |
 
 ## Approval contract
 
@@ -62,4 +63,4 @@ Resetting a work item or queuing a retry supersedes approval-capable runs. A sta
 
 ## Planned, not exposed
 
-The following contracts remain future work for Milestone 3+: durable Cloud Tasks worker queues, ephemeral isolated container test execution, private GCS build artifact storage, and real-time SSE run progress streaming.
+The following contracts remain future work for Milestone 3+: Cloud Run Jobs sandbox invocation, private GCS build artifact storage, and real-time SSE run progress streaming.

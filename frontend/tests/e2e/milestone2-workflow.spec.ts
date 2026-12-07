@@ -301,3 +301,87 @@ test("displays live PR CI failure status and queues a repair run pinned to the o
   await expect(page).toHaveURL(/\/runs\/run-repair-4$/);
   await expect(page.getByText(/Targeting open PR #4/)).toBeVisible();
 });
+
+test("shows live sandbox execution banner and detailed sandbox lint/test evidence", async ({
+  page,
+}) => {
+  let checksFinished = false;
+
+  const runningRun = {
+    id: "run-sbx-1",
+    project_id: "proj-m2-1",
+    work_item: {
+      id: "wi-sbx-1",
+      project_id: "proj-m2-1",
+      kind: "bug",
+      title: "Fix calculator subtraction bug",
+      description: "Return a + b instead of a - b.",
+      status: "checks_running",
+      current_run_id: "run-sbx-1",
+      created_at: "2026-12-02T12:00:00Z",
+    },
+    status: "checks_running",
+    model_name: "gemini-3-flash-preview",
+    repository_commit_sha: "e".repeat(40),
+    plan: null,
+    plan_approval: { status: "approved", decided_at: "2026-12-02T12:01:00Z" },
+    pull_request_approval: { status: "not_required" },
+    timeline: [],
+    patch_summary: null,
+    changed_paths: [],
+    file_patches: [],
+    check_evidence: [],
+    pull_request: null,
+    created_at: "2026-12-02T12:00:00Z",
+    updated_at: "2026-12-02T12:01:30Z",
+  };
+
+  const reviewReadyRun = {
+    ...runningRun,
+    work_item: { ...runningRun.work_item, status: "review_ready" },
+    status: "review_ready",
+    patch_summary: "Fixed addition in src/calc.py.",
+    changed_paths: ["src/calc.py"],
+    file_patches: [
+      {
+        path: "src/calc.py",
+        summary: "Fix addition",
+        unified_diff:
+          "--- a/src/calc.py\n+++ b/src/calc.py\n@@ -1,2 +1,2 @@\n-    return a - b\n+    return a + b",
+      },
+    ],
+    check_evidence: [
+      {
+        command_label: "Sandbox Ruff lint",
+        outcome: "passed",
+        summary: "ruff check passed with zero lint violations.",
+        completed_at: "2026-12-02T12:02:00Z",
+      },
+      {
+        command_label: "Sandbox Pytest suite",
+        outcome: "passed",
+        summary: "4 passed in 0.14s",
+        completed_at: "2026-12-02T12:02:05Z",
+      },
+    ],
+    pull_request_approval: { status: "pending" },
+  };
+
+  await page.route("**/api/v1/runs/run-sbx-1", async (route) => {
+    const payload = checksFinished ? reviewReadyRun : runningRun;
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(payload),
+    });
+  });
+
+  await page.goto("/runs/run-sbx-1");
+  await expect(page.getByText("Running isolated lint and test checks in sandbox…")).toBeVisible();
+
+  checksFinished = true;
+  await page.reload();
+  await expect(page.getByText("Sandbox Ruff lint")).toBeVisible();
+  await expect(page.getByText("Sandbox Pytest suite")).toBeVisible();
+  await expect(page.getByText("4 passed in 0.14s")).toBeVisible();
+});

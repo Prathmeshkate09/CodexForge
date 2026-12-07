@@ -12,7 +12,11 @@ from app.core.errors import ConflictError
 from app.core.github_client import GitHubClient, is_path_redacted
 from app.domain.workflow import ApprovalAction, ApprovalDecision, WorkItemStatus
 from app.schemas.workflow import ExecutionRunRead
-from app.services.check_runner import CheckRunner, StaticCheckRunner
+from app.services.check_runner import (
+    CheckRunner,
+    RepoSnapshotContext,
+    build_check_runner,
+)
 from app.services.openai_responses import StructuredJsonProvider, create_llm_provider
 from app.services.workflow import WorkflowService
 
@@ -63,7 +67,7 @@ class PatchWorkerService:
         self._settings = settings
         self._github_client = github_client or GitHubClient(settings)
         self._responses_provider = responses_provider
-        self._check_runner: CheckRunner = check_runner or StaticCheckRunner()
+        self._check_runner: CheckRunner = check_runner or build_check_runner(settings)
         self._workflow = WorkflowService(session)
 
     async def execute_patch_worker(
@@ -98,7 +102,9 @@ class PatchWorkerService:
         # 3. Fetch bounded file contents for approved plan paths
         base_files: dict[str, str] = {}
         plan_content = self._extract_plan_content(run.provider_output_items)
+        prior_check_feedback = self._extract_failed_checks_summary(run.provider_output_items)
         target_paths = self._collect_target_paths(plan_content)
+        repo_snapshot: RepoSnapshotContext | None = None
         if (
             project.github_installation_id is not None
             and "/" in project.github_full_name
@@ -106,6 +112,13 @@ class PatchWorkerService:
         ):
             owner, repo = project.github_full_name.split("/", 1)
             commit_sha = run.base_commit_sha or work_item.base_commit_sha or ""
+            repo_snapshot = RepoSnapshotContext(
+                github_client=self._github_client,
+                installation_id=project.github_installation_id,
+                owner=owner,
+                repo=repo,
+                commit_sha=commit_sha,
+            )
             for path in target_paths:
                 if is_path_redacted(path):
                     continue
@@ -129,6 +142,7 @@ class PatchWorkerService:
             work_item_description=work_item.description,
             plan_content=plan_content,
             base_files=base_files,
+            check_feedback=prior_check_feedback,
         )
 
         # 5. Transition to CHECKS_QUEUED -> CHECKS_RUNNING and run CheckRunner
@@ -160,7 +174,39 @@ class PatchWorkerService:
             check_evidence = await self._check_runner.run_checks(
                 changed_files=patch_files,
                 base_files=base_files,
+                repo_snapshot=repo_snapshot,
             )
+            for _attempt in range(self._settings.sandbox_auto_repair_attempts):
+                failed_feedback = self._format_failed_checks(check_evidence)
+                if failed_feedback is None or not patch_files:
+                    break
+                if any(
+                    c.get("command_label") == "CodexForge path & secret policy"
+                    and c.get("outcome") == "failed"
+                    for c in check_evidence
+                ):
+                    break
+                repaired_summary, repaired_files, repaired_diffs, repair_err = (
+                    await self._generate_patch_edits(
+                        actor_subject=actor_subject,
+                        work_item_title=work_item.title,
+                        work_item_description=work_item.description,
+                        plan_content=plan_content,
+                        base_files=base_files,
+                        current_files={**base_files, **patch_files},
+                        check_feedback=failed_feedback,
+                    )
+                )
+                if repair_err is not None or not repaired_files:
+                    break
+                patch_summary = repaired_summary
+                patch_files = repaired_files
+                file_patches = repaired_diffs
+                check_evidence = await self._check_runner.run_checks(
+                    changed_files=patch_files,
+                    base_files=base_files,
+                    repo_snapshot=repo_snapshot,
+                )
         changed_paths = sorted(patch_files.keys())
 
         items = [
@@ -213,6 +259,8 @@ class PatchWorkerService:
         work_item_description: str,
         plan_content: dict[str, Any] | None,
         base_files: dict[str, str],
+        current_files: dict[str, str] | None = None,
+        check_feedback: str | None = None,
     ) -> tuple[str, dict[str, str], list[dict[str, str]], str | None]:
         provider = self._responses_provider or create_llm_provider(self._settings)
 
@@ -227,10 +275,16 @@ class PatchWorkerService:
                 None,
             )
 
+        prompt_files = current_files or base_files
         file_blocks = "\n\n".join(
-            f"=== FILE: {path} ===\n{content}" for path, content in base_files.items()
+            f"=== FILE: {path} ===\n{content}" for path, content in prompt_files.items()
         )
         plan_summary = str((plan_content or {}).get("summary") or "")
+        feedback_section = (
+            f"\nPrevious Check Failures (fix every listed error cleanly):\n{check_feedback}\n"
+            if check_feedback
+            else ""
+        )
         prompt = (
             f"Produce minimal, production-quality edits to resolve this request.\n"
             f"CRITICAL RULES:\n"
@@ -240,7 +294,8 @@ class PatchWorkerService:
             "- Never include secrets or skip error handling.\n\n"
             f"Title: {work_item_title}\n"
             f"Description: {work_item_description}\n"
-            f"Approved Plan Summary: {plan_summary}\n\n"
+            f"Approved Plan Summary: {plan_summary}\n"
+            f"{feedback_section}\n"
             f"Source Files:\n{file_blocks}"
         )
 
@@ -309,6 +364,31 @@ class PatchWorkerService:
                 [],
                 f"{exc} Retry patch generation once provider capacity recovers.",
             )
+
+    @staticmethod
+    def _format_failed_checks(check_evidence: list[dict[str, Any]]) -> str | None:
+        failures = [
+            f"- {c.get('command_label', 'Check')}: {str(c.get('summary', '')).strip()}"
+            for c in check_evidence
+            if isinstance(c, dict) and c.get("outcome") == "failed"
+        ]
+        if not failures:
+            return None
+        return "\n".join(failures)[:3500]
+
+    @classmethod
+    def _extract_failed_checks_summary(
+        cls,
+        output_items: list[dict[str, Any]] | None,
+    ) -> str | None:
+        if not output_items:
+            return None
+        for item in output_items:
+            if isinstance(item, dict) and item.get("type") == "patch":
+                checks = item.get("check_evidence")
+                if isinstance(checks, list):
+                    return cls._format_failed_checks(checks)
+        return None
 
     @staticmethod
     def _extract_plan_content(

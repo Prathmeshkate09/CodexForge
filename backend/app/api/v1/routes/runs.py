@@ -13,12 +13,9 @@ from app.schemas.workflow import (
     PullRequestStatusRead,
     WorkItemSubmission,
 )
-from app.services.background import (
-    execute_patch_background,
-    execute_planning_background,
-)
 from app.services.patch_worker import PatchWorkerService
 from app.services.planning_worker import PlanningWorkerService
+from app.services.queue import dispatch_run_job
 from app.services.workflow import WorkflowService
 
 router = APIRouter()
@@ -62,16 +59,13 @@ async def retry_plan_for_run(
         correlation_id=request.state.correlation_id,
     )
     await session.commit()
-    database = getattr(request.app.state, "database", None)
-    if database is not None:
-        background_tasks.add_task(
-            execute_planning_background,
-            database,
-            get_app_settings(request),
-            run_id=result.id,
-            actor_subject=principal.subject,
-            correlation_id=request.state.correlation_id,
-        )
+    await dispatch_run_job(
+        request,
+        background_tasks,
+        job_type="plan",
+        run_id=result.id,
+        actor_subject=principal.subject,
+    )
     return result
 
 
@@ -110,16 +104,13 @@ async def decide_plan_approval(
     )
     await session.commit()
     if payload.decision == "approve":
-        database = getattr(request.app.state, "database", None)
-        if database is not None:
-            background_tasks.add_task(
-                execute_patch_background,
-                database,
-                get_app_settings(request),
-                run_id=run_id,
-                actor_subject=principal.subject,
-                correlation_id=request.state.correlation_id,
-            )
+        await dispatch_run_job(
+            request,
+            background_tasks,
+            job_type="patch",
+            run_id=run_id,
+            actor_subject=principal.subject,
+        )
     return result
 
 
@@ -193,14 +184,11 @@ async def repair_pull_request(
         correlation_id=request.state.correlation_id,
     )
     await session.commit()
-    database = getattr(request.app.state, "database", None)
-    if database is not None:
-        background_tasks.add_task(
-            execute_planning_background,
-            database,
-            get_app_settings(request),
-            run_id=submission.run.id,
-            actor_subject=principal.subject,
-            correlation_id=request.state.correlation_id,
-        )
+    await dispatch_run_job(
+        request,
+        background_tasks,
+        job_type="plan",
+        run_id=submission.run.id,
+        actor_subject=principal.subject,
+    )
     return submission

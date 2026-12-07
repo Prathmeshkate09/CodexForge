@@ -5,6 +5,7 @@ import fnmatch
 import re
 import time
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 import httpx
 import jwt
@@ -598,3 +599,54 @@ class GitHubClient:
             "url": data["html_url"],
             "branch_name": head_branch,
         }
+
+    async def get_repository_archive(
+        self,
+        installation_id: int,
+        owner: str,
+        repo: str,
+        commit_sha: str,
+        *,
+        max_bytes: int = 26_214_400,
+    ) -> bytes:
+        """Download a bounded archive for a pinned commit without leaking auth on redirect."""
+        token = await self.get_installation_access_token(installation_id)
+        headers = {
+            "Authorization": f"token {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        url = f"https://api.github.com/repos/{owner}/{repo}/tarball/{commit_sha}"
+        client = self._client or httpx.AsyncClient(timeout=30.0, trust_env=False)
+        try:
+            resp = await client.get(url, headers=headers, follow_redirects=False)
+            if resp.status_code in {301, 302, 303, 307, 308}:
+                location = resp.headers.get("location", "")
+                parsed = urlsplit(location)
+                hostname = (parsed.hostname or "").lower()
+                if parsed.scheme != "https" or not (
+                    hostname == "codeload.github.com"
+                    or hostname.endswith(".githubusercontent.com")
+                    or hostname == "github.com"
+                ):
+                    raise ServiceUnavailableError(
+                        "GitHub returned an untrusted archive redirect location."
+                    )
+                resp = await client.get(location, follow_redirects=False)
+            if resp.status_code == 404:
+                raise NotFoundError(
+                    f"Archive for {owner}/{repo}@{commit_sha[:8]} was not found on GitHub."
+                )
+            if resp.status_code != 200:
+                raise ServiceUnavailableError(
+                    f"Failed to download repository archive (status {resp.status_code})."
+                )
+            archive_bytes = resp.content
+            if len(archive_bytes) > max_bytes:
+                raise ConflictError(
+                    f"Repository archive exceeds the {max_bytes} byte sandbox snapshot limit."
+                )
+            return archive_bytes
+        finally:
+            if self._client is None:
+                await client.aclose()

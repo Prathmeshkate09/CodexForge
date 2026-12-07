@@ -5,7 +5,9 @@ export function PatchReviewCard({ run }: { run: ExecutionRun }) {
   const generatePatchMutation = useGeneratePatch(run.id);
   const canRetryPatch = run.status === "failed" && run.plan_approval.status === "approved";
   const filePatches = run.file_patches ?? [];
+  const isCheckingInSandbox = run.status === "checks_queued" || run.status === "checks_running";
   const hasPatch = Boolean(
+    isCheckingInSandbox ||
     run.patch_summary ||
     run.changed_paths.length ||
     filePatches.length ||
@@ -99,6 +101,11 @@ export function PatchReviewCard({ run }: { run: ExecutionRun }) {
           </div>
           <div>
             <h3 className="section-title">Controlled checks</h3>
+            {isCheckingInSandbox ? (
+              <p className="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+                Running isolated lint and test checks in sandbox…
+              </p>
+            ) : null}
             <ul className="mt-3 space-y-3">
               {run.check_evidence.map((check) => (
                 <li key={check.command_label} className="rounded-xl border border-slate-200 p-4">
@@ -112,7 +119,13 @@ export function PatchReviewCard({ run }: { run: ExecutionRun }) {
                       {check.outcome === "not_run" ? "Not run" : check.outcome}
                     </span>
                   </div>
-                  <p className="mt-2 text-sm leading-6 text-slate-600">{check.summary}</p>
+                  {check.summary.includes("\n") ? (
+                    <pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-950 p-3 font-mono text-xs leading-5 text-slate-200">
+                      {check.summary}
+                    </pre>
+                  ) : (
+                    <p className="mt-2 text-sm leading-6 text-slate-600">{check.summary}</p>
+                  )}
                 </li>
               ))}
             </ul>

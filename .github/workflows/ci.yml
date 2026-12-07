@@ -105,6 +105,8 @@ jobs:
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - run: docker build --file docker/backend.Dockerfile --tag codexforge-api:${{ github.sha }} .
       - run: docker build --build-arg VITE_API_TRANSPORT_MODE=local-container-proxy --build-arg VITE_API_BASE_URL=/api/v1 --file docker/frontend.Dockerfile --tag codexforge-web:${{ github.sha }} .
+      - run: docker build --file docker/sandbox.Dockerfile --tag codexforge-sandbox:${{ github.sha }} .
+      - run: docker build --file docker/sandbox-runner.Dockerfile --tag codexforge-sandbox-runner:${{ github.sha }} .
       - name: Scan backend image for high and critical vulnerabilities
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0, immutable safe release
         with:
@@ -117,6 +119,22 @@ jobs:
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0, immutable safe release
         with:
           image-ref: codexforge-web:${{ github.sha }}
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+      - name: Scan sandbox image for high and critical vulnerabilities
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0, immutable safe release
+        with:
+          image-ref: codexforge-sandbox:${{ github.sha }}
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+      - name: Scan sandbox-runner image for high and critical vulnerabilities
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0, immutable safe release
+        with:
+          image-ref: codexforge-sandbox-runner:${{ github.sha }}
           format: table
           exit-code: '1'
           ignore-unfixed: true

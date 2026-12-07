@@ -6,11 +6,11 @@ from typing import Annotated
 from fastapi import APIRouter, BackgroundTasks, Header, Query, Request, status
 from fastapi.responses import JSONResponse
 
-from app.api.deps import PrincipalDep, SessionDep, get_app_settings
+from app.api.deps import PrincipalDep, SessionDep
 from app.core.errors import ConflictError
 from app.schemas.workflow import WorkItemCreate, WorkItemRead, WorkItemSubmission
-from app.services.background import execute_planning_background
 from app.services.idempotency import IdempotencyService
+from app.services.queue import dispatch_run_job
 from app.services.workflow import WorkflowService
 
 router = APIRouter()
@@ -61,14 +61,11 @@ async def create_work_item(
         reservation, status_code=status.HTTP_201_CREATED, response_body=response_body
     )
     await session.commit()
-    database = getattr(request.app.state, "database", None)
-    if database is not None:
-        background_tasks.add_task(
-            execute_planning_background,
-            database,
-            get_app_settings(request),
-            run_id=submission.run.id,
-            actor_subject=principal.subject,
-            correlation_id=request.state.correlation_id,
-        )
+    await dispatch_run_job(
+        request,
+        background_tasks,
+        job_type="plan",
+        run_id=submission.run.id,
+        actor_subject=principal.subject,
+    )
     return submission

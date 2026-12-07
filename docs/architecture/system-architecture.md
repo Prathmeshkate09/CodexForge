@@ -4,7 +4,7 @@
 
 CodexForge is an independent developer tool powered by OpenAI APIs. It is intentionally approval-first: analysis, patch generation, and GitHub delivery are distinct stages with server-enforced human decisions. It is not an official OpenAI product, and it never automatically merges, deploys, rotates credentials, changes infrastructure, or executes model-generated shell text.
 
-The current codebase implements the Milestone 2 approval-first workflow end to end: FastAPI JWT verification, subject-scoped PostgreSQL/Alembic persistence, idempotency, audit events, GitHub App RS256 authentication, GitHub App installation verification (`POST /projects/{id}/verify-github`) and HMAC webhooks, redacted repository & failed-CI evidence collection, OpenAI Responses API (`OpenAIResponsesProvider`) planning and unified-diff patch generation, `StaticCheckRunner` in-memory syntax/policy validation (with honest `not_run` full test suite reporting), constrained Gate 2 Draft PR creation, and the React workspace client. Ephemeral Cloud Run sandbox container test execution, Cloud Tasks dispatch, private GCS artifact storage, and SSE streaming remain planned for Milestone 3.
+The current codebase implements the approval-first workflow end to end with durable queue separation and isolated pre-PR sandbox checks: FastAPI JWT verification, subject-scoped PostgreSQL/Alembic persistence, idempotency, audit events, GitHub App RS256 authentication, GitHub App installation verification (`POST /projects/{id}/verify-github`) and HMAC webhooks, redacted repository & failed-CI evidence collection, OpenAI Responses / Google Gemini compatibility planning and unified-diff patch generation, `JobDispatcher` (`inline` for tests, Redis Streams + `worker_main` locally, Cloud Tasks + OIDC `/internal/tasks/execute` receiver), `DockerSandboxCheckRunner` executing allowlisted `ruff`/`pytest` checks inside ephemeral air-gapped `--network=none --read-only` containers (with bounded pre-Gate-2 self-repair), constrained Gate 2 Draft PR creation/branch repair, and the React workspace client. Private GCS artifact storage, Cloud Run Jobs runner integration, SSE streaming, and organization/team RBAC remain planned for subsequent milestones.
 
 ## Target topology
 
@@ -12,16 +12,20 @@ The current codebase implements the Milestone 2 approval-first workflow end to e
 Browser (Firebase Hosting SPA)
   | Firebase ID token + HTTPS
   v
-FastAPI API (local container / Cloud Run)
-  |- authorization, rate limits, audit, workflow state
-  |- GitHub App boundary (RS256 JWT + installation tokens + HMAC webhooks)
-  |- OpenAIResponsesProvider boundary (responses.create + structured JSON + fallback)
-  |- BackgroundTasks worker execution -> StaticCheckRunner (in-memory AST/JSON/YAML/policy)
-  v                 v
-PostgreSQL       Redis
-source of truth  ephemeral rate limits
-
-(Milestone 3+ target adds Cloud Tasks -> ephemeral isolated Cloud Run test runner + private GCS artifacts)
+FastAPI API (codexforge-backend / Cloud Run API, no Docker socket)
+  |- authorization, rate limits, audit, workflow state, PR delivery
+  |- JobDispatcher -> Redis Streams (local) | Cloud Tasks OIDC (cloud)
+  v
+codexforge-worker (worker_main / internal Cloud Tasks receiver)
+  |- OpenAI / Gemini boundary (structured JSON + fallback)
+  |- GitHub App boundary (RS256 JWT + bounded redacted archive snapshots)
+  |- CheckRunner -> StaticCheckRunner | DockerSandboxCheckRunner
+                                             |
+                                             v
+                                 codexforge-sandbox-runner (no secrets/DB)
+                                             |
+                                             v
+                                 codexforge-sandbox (--network=none, --read-only)
 ```
 
 The browser never receives GitHub App, OpenAI, database, Redis, Cloud Tasks, Cloud Storage, or cloud service-account credentials. Firebase web configuration is browser-visible by design, but it is not a server credential and must be restricted by Firebase/Google Cloud configuration.
