@@ -3,11 +3,20 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        var storedScheme = localStorage.getItem("color-scheme");
+        if (storedScheme === "light" || storedScheme === "dark") {
+          document.querySelector('meta[name="color-scheme"]').content = storedScheme;
+        }
+      } catch (_err) {}
+    </script>
     <meta
       name="description"
       content="CodexForge is an independent approval-first developer tool powered by OpenAI APIs."
     />
-    <title>CodexForge</title>
+    <title>Workspace | CodexForge</title>
   </head>
   <body>
     <div id="root"></div>

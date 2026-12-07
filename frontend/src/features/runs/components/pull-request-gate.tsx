@@ -2,6 +2,14 @@ import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import type { ExecutionRun, PullRequestStatus } from "../../../shared/api/contracts";
+import {
+  CheckCircleIcon,
+  ClockIcon,
+  GitBranchIcon,
+  GitPullRequestIcon,
+  MinusCircleIcon,
+  XCircleIcon,
+} from "../../../shared/ui/icons";
 import { ApprovalBadge } from "../../../shared/ui/status-badge";
 import { usePullRequestApproval, usePullRequestStatus, useRepairPullRequest } from "../hooks";
 
@@ -15,11 +23,11 @@ function safeGitHubPullRequestUrl(value: string): string | undefined {
 }
 
 function ciStatusBadge(status: PullRequestStatus["ci_status"]) {
-  const styles: Record<PullRequestStatus["ci_status"], string> = {
-    success: "bg-emerald-100 text-emerald-800",
-    failure: "bg-red-100 text-red-800",
-    pending: "bg-amber-100 text-amber-900",
-    unknown: "bg-slate-100 text-slate-700",
+  const tones: Record<PullRequestStatus["ci_status"], string> = {
+    success: "tone-success",
+    failure: "tone-danger",
+    pending: "tone-warning",
+    unknown: "tone-neutral",
   };
   const labels: Record<PullRequestStatus["ci_status"], string> = {
     success: "CI passing",
@@ -27,7 +35,23 @@ function ciStatusBadge(status: PullRequestStatus["ci_status"]) {
     pending: "CI running…",
     unknown: "CI status unavailable",
   };
-  return <span className={`status-badge ${styles[status]}`}>{labels[status]}</span>;
+  const icon =
+    status === "success" ? (
+      <CheckCircleIcon className="h-3.5 w-3.5 shrink-0" />
+    ) : status === "failure" ? (
+      <XCircleIcon className="h-3.5 w-3.5 shrink-0" />
+    ) : status === "pending" ? (
+      <ClockIcon className="h-3.5 w-3.5 shrink-0" />
+    ) : (
+      <MinusCircleIcon className="h-3.5 w-3.5 shrink-0" />
+    );
+
+  return (
+    <span className={`status-badge ${tones[status]}`}>
+      {icon}
+      <span>{labels[status]}</span>
+    </span>
+  );
 }
 
 export function PullRequestGate({ run }: { run: ExecutionRun }) {
@@ -54,19 +78,27 @@ export function PullRequestGate({ run }: { run: ExecutionRun }) {
         <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
           <div>
             <p className="eyebrow">Approval gate two</p>
-            <h2 id="pr-title" className="mt-1 text-xl font-semibold text-slate-950">
+            <h2 id="pr-title" className="mt-1 text-lg font-semibold text-body">
               Branch and pull request
             </h2>
           </div>
           {prStatus ? ciStatusBadge(prStatus.ci_status) : null}
         </div>
-        <p className="mt-3 text-sm leading-6 text-slate-600">
-          {run.pull_request.updated_existing_pr
-            ? "The approved follow-up commit has been pushed to the open pull request branch."
-            : "The approved change is available for normal GitHub review."}
-        </p>
+
+        <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-muted">
+          <span className="status-badge tone-neutral font-mono">
+            <GitBranchIcon className="h-3.5 w-3.5 shrink-0" />
+            <span>{run.pull_request.branch_name}</span>
+          </span>
+          <p className="text-sm text-muted">
+            {run.pull_request.updated_existing_pr
+              ? "Approved follow-up commit pushed to the open pull request branch."
+              : "Approved change pushed for GitHub review."}
+          </p>
+        </div>
+
         {prStatus?.failed_job_name && prStatus.ci_status === "failure" ? (
-          <p className="mt-3 rounded-xl bg-red-50 px-4 py-3 text-sm text-red-900">
+          <p className="tone-danger mt-3.5 rounded-lg px-4 py-3 text-sm">
             Failing workflow: <span className="font-semibold">{prStatus.failed_job_name}</span>.
             {failedCiUrl ? (
               <>
@@ -79,13 +111,15 @@ export function PullRequestGate({ run }: { run: ExecutionRun }) {
             ) : null}
           </p>
         ) : null}
+
         <div className="mt-5 flex flex-wrap items-center gap-3">
           {pullRequestUrl ? (
             <a className="button-primary" href={pullRequestUrl} target="_blank" rel="noreferrer">
-              Open pull request #{run.pull_request.number}
+              <GitPullRequestIcon className="h-4 w-4 shrink-0" />
+              <span>Open pull request #{run.pull_request.number}</span>
             </a>
           ) : (
-            <p className="rounded-xl bg-red-50 px-4 py-3 text-sm text-red-800" role="alert">
+            <p className="tone-danger rounded-lg px-4 py-3 text-sm" role="alert">
               The API returned an invalid pull request URL. No external link was opened.
             </p>
           )}
@@ -130,26 +164,26 @@ export function PullRequestGate({ run }: { run: ExecutionRun }) {
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div>
           <p className="eyebrow">Approval gate two</p>
-          <h2 id="pr-title" className="mt-1 text-xl font-semibold text-slate-950">
+          <h2 id="pr-title" className="mt-1 text-lg font-semibold text-body">
             Branch and pull request creation
           </h2>
         </div>
         <ApprovalBadge status={run.pull_request_approval.status} />
       </div>
-      <p className="mt-3 text-sm leading-6 text-slate-600">
+      <p className="mt-2.5 text-sm leading-6 text-muted">
         Viewing this page cannot create a branch or pull request. GitHub write access is released
         only after you explicitly confirm this separate approval.
       </p>
 
       {!canRequestPr && run.pull_request_approval.status !== "approved" ? (
-        <p className="mt-4 rounded-xl bg-slate-100 px-4 py-3 text-sm text-slate-700">
+        <p className="panel-subtle mt-4 text-sm text-muted">
           This action is locked until the plan is approved and controlled checks are ready for
           review.
         </p>
       ) : null}
 
       {run.pull_request_approval.status === "approved" ? (
-        <p className="mt-4 rounded-xl bg-indigo-50 px-4 py-3 text-sm text-indigo-900">
+        <p className="tone-accent mt-4 rounded-lg px-4 py-3 text-sm">
           Your approval is recorded. CodexForge may now create the branch and pull request through
           the controlled backend workflow.
         </p>
@@ -162,20 +196,18 @@ export function PullRequestGate({ run }: { run: ExecutionRun }) {
       ) : null}
 
       {canRequestPr && run.pull_request_approval.status === "pending" && isConfirming ? (
-        <div className="mt-5 rounded-xl border border-amber-300 bg-amber-50 p-5">
-          <h3 className="text-sm font-semibold text-amber-950">
-            Confirm GitHub write authorization
-          </h3>
-          <p className="mt-2 text-sm leading-6 text-amber-900">
+        <div className="tone-warning mt-5 rounded-xl p-5">
+          <h3 className="text-sm font-semibold text-body">Confirm GitHub write authorization</h3>
+          <p className="mt-1.5 text-sm leading-6 opacity-90">
             This is the final approval. Confirming authorizes the backend to create a branch and a
             pull request for this reviewed patch.
           </p>
-          <label className="field-label mt-4" htmlFor="pr-approval-comment">
+          <label className="field-label mt-4 text-xs" htmlFor="pr-approval-comment">
             Review note (optional)
           </label>
           <textarea
             id="pr-approval-comment"
-            className="field-control mt-1 bg-white"
+            className="field-control mt-1"
             rows={3}
             value={comment}
             onChange={(event) => setComment(event.target.value)}

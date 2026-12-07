@@ -1,58 +1,110 @@
 import { Link, Outlet, useLocation } from "react-router-dom";
 
 import { useAuth } from "../../features/auth/auth-context";
+import { BrandMarkIcon, MoonIcon, SunIcon } from "../../shared/ui/icons";
+import { useThemePreference } from "../../shared/ui/theme";
 
 export function AppShell() {
   const location = useLocation();
   const auth = useAuth();
+  const { resolvedTheme, toggleTheme } = useThemePreference();
   const isDashboard = location.pathname === "/";
+  const runPathId = location.pathname.startsWith("/runs/")
+    ? location.pathname.slice("/runs/".length).slice(0, 8)
+    : null;
   const accountLabel = auth.user?.displayName ?? auth.user?.email ?? "Signed in";
+  const accountInitial = accountLabel.trim().charAt(0).toUpperCase() || "U";
+  const isDark = resolvedTheme === "dark";
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-950">
+    <div className="min-h-screen">
       <a href="#main-content" className="skip-link">
         Skip to main content
       </a>
-      <header className="border-b border-slate-200 bg-white">
-        <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-5 py-4 sm:px-8">
-          <Link to="/" className="group flex items-center gap-3" aria-label="CodexForge dashboard">
-            <span className="grid h-9 w-9 place-items-center rounded-xl bg-indigo-600 text-sm font-bold text-white shadow-sm">
-              CF
-            </span>
-            <span>
-              <span className="block text-sm font-bold tracking-tight text-slate-950">
-                CodexForge
-              </span>
-              <span className="block text-xs text-slate-500">
-                Approval-first developer workflow
-              </span>
-            </span>
-          </Link>
+      <header className="app-header sticky top-0 z-30">
+        <div className="mx-auto flex h-13 max-w-7xl items-center justify-between gap-4 px-4 py-2.5 sm:px-6 lg:px-8">
+          <div className="flex min-w-0 items-center gap-3">
+            <Link
+              to="/"
+              className="flex shrink-0 items-center gap-2 text-body hover:opacity-85"
+              aria-label="CodexForge dashboard"
+            >
+              <BrandMarkIcon className="h-5 w-5 shrink-0" />
+              <span className="text-sm font-semibold tracking-tight">CodexForge</span>
+            </Link>
+
+            {runPathId ? (
+              <nav aria-label="Breadcrumb" className="hidden items-center gap-2 text-xs sm:flex">
+                <span className="text-muted" aria-hidden="true">
+                  /
+                </span>
+                <Link to="/" className="text-muted hover:text-body">
+                  Workspace
+                </Link>
+                <span className="text-muted" aria-hidden="true">
+                  /
+                </span>
+                <span className="font-mono font-medium text-body">run-{runPathId}</span>
+              </nav>
+            ) : null}
+          </div>
+
           <div className="flex items-center gap-2">
-            <nav aria-label="Primary navigation" className="flex items-center gap-1">
-              <Link className={isDashboard ? "nav-link nav-link-active" : "nav-link"} to="/">
+            <nav aria-label="Primary navigation" className="hidden items-center gap-1 sm:flex">
+              <Link
+                className={
+                  isDashboard
+                    ? "rounded-md px-2.5 py-1 text-xs font-medium text-body"
+                    : "rounded-md px-2.5 py-1 text-xs font-medium text-muted hover:text-body"
+                }
+                to="/"
+              >
                 Workspace
               </Link>
             </nav>
+
+            <button
+              type="button"
+              className="button-secondary min-h-8 px-2.5 py-1 text-xs"
+              aria-pressed={isDark}
+              aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
+              title={isDark ? "Switch to light mode" : "Switch to dark mode"}
+              onClick={toggleTheme}
+            >
+              {isDark ? <SunIcon className="h-3.5 w-3.5" /> : <MoonIcon className="h-3.5 w-3.5" />}
+              <span className="hidden md:inline">{isDark ? "Light" : "Dark"}</span>
+            </button>
+
             {auth.status === "authenticated" ? (
-              <div className="hidden items-center gap-2 border-l border-slate-200 pl-3 sm:flex">
-                <span className="max-w-36 truncate text-xs text-slate-600" title={accountLabel}>
+              <div className="surface-divider hidden items-center gap-2 border-l pl-2.5 sm:flex">
+                <span
+                  className="tone-neutral grid h-6 w-6 place-items-center rounded-full text-[11px] font-semibold"
+                  aria-hidden="true"
+                >
+                  {accountInitial}
+                </span>
+                <span className="max-w-32 truncate text-xs text-muted" title={accountLabel}>
                   {accountLabel}
                 </span>
-                <button type="button" className="nav-link" onClick={() => void auth.signOut()}>
+                <button
+                  type="button"
+                  className="rounded px-2 py-1 text-xs font-medium text-muted hover:text-body"
+                  onClick={() => void auth.signOut()}
+                >
                   Sign out
                 </button>
               </div>
             ) : null}
+
             {auth.status === "development_token" ? (
-              <span className="hidden rounded-full bg-amber-100 px-2.5 py-1 text-xs font-semibold text-amber-900 sm:inline-flex">
-                Local development token
+              <span className="status-badge tone-warning hidden sm:inline-flex">
+                Local dev token
               </span>
             ) : null}
           </div>
         </div>
       </header>
-      <main id="main-content" className="mx-auto max-w-7xl px-5 py-8 sm:px-8 sm:py-10">
+      <main id="main-content" className="mx-auto max-w-7xl px-4 py-5 sm:px-6 sm:py-6 lg:px-8">
         <Outlet />
       </main>
     </div>

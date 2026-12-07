@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import type { ExecutionRun } from "../../../shared/api/contracts";
@@ -71,8 +71,14 @@ describe("PatchReviewCard", () => {
     expect(screen.getByText("Updated app/main.py health handler.")).toBeInTheDocument();
     expect(screen.getByText("app/main.py")).toBeInTheDocument();
     expect(screen.getByText("Return ok payload")).toBeInTheDocument();
+    expect(screen.getByText("+1")).toBeInTheDocument();
+    expect(screen.getByText("-1")).toBeInTheDocument();
     expect(screen.getByText(/\+\s+return 'ok'/)).toBeInTheDocument();
     expect(screen.getByText("Not run")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Collapse" }));
+    expect(screen.getByRole("button", { name: "Expand" })).toBeInTheDocument();
+    expect(screen.queryByText(/\+\s+return 'ok'/)).not.toBeInTheDocument();
   });
 
   it("falls back to changed_paths when file_patches is empty", () => {

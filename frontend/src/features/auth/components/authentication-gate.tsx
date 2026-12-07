@@ -20,7 +20,7 @@ export function AuthenticationGate() {
           complete. Add the following values to an untracked <code>frontend/.env.local</code> file,
           then restart Vite.
         </p>
-        <ul className="mt-4 list-disc space-y-1 pl-5 font-mono text-xs text-slate-700">
+        <ul className="mt-4 list-disc space-y-1 pl-5 font-mono text-xs text-body">
           {auth.missingConfiguration.map((variable) => (
             <li key={variable}>{variable}</li>
           ))}
@@ -36,15 +36,12 @@ export function AuthenticationGate() {
 
   if (auth.status === "unauthenticated") {
     return (
-      <section
-        className="rounded-2xl border border-slate-200 bg-white p-7 shadow-panel"
-        aria-labelledby="sign-in-title"
-      >
+      <section className="panel mx-auto max-w-2xl" aria-labelledby="sign-in-title">
         <p className="eyebrow">Secure access</p>
-        <h1 id="sign-in-title" className="mt-1 text-2xl font-semibold text-slate-950">
+        <h1 id="sign-in-title" className="mt-1 text-2xl font-semibold text-body">
           Sign in to your CodexForge workspace
         </h1>
-        <p className="mt-3 max-w-2xl text-sm leading-6 text-slate-600">
+        <p className="mt-3 text-sm leading-6 text-muted">
           Google sign-in provides a Firebase ID token. CodexForge attaches it to protected API
           calls; it does not expose GitHub, OpenAI, database, or cloud credentials to the browser.
         </p>

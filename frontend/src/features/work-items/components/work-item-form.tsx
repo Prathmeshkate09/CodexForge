@@ -4,7 +4,8 @@ import { useForm } from "react-hook-form";
 import { useNavigate } from "react-router-dom";
 
 import { createIdempotencyKey } from "../../../shared/api/client";
-import type { Project } from "../../../shared/api/contracts";
+import type { Project, WorkItemKind } from "../../../shared/api/contracts";
+import { AlertTriangleIcon } from "../../../shared/ui/icons";
 import { createWorkItem } from "../api";
 import { workItemsQueryKey } from "../hooks";
 import { workItemFormSchema, type WorkItemFormValues } from "../schema";
@@ -12,6 +13,28 @@ import { workItemFormSchema, type WorkItemFormValues } from "../schema";
 interface WorkItemFormProps {
   project: Project;
 }
+
+const REQUEST_KIND_OPTIONS: ReadonlyArray<{
+  value: WorkItemKind;
+  label: string;
+  hint: string;
+}> = [
+  {
+    value: "feature",
+    label: "Feature request",
+    hint: "Add a helper, endpoint, or capability",
+  },
+  {
+    value: "bug",
+    label: "Bug report",
+    hint: "Diagnose and fix broken behavior",
+  },
+  {
+    value: "failed_ci",
+    label: "Failed CI run",
+    hint: "Analyze failing GitHub Actions logs",
+  },
+];
 
 export function WorkItemForm({ project }: WorkItemFormProps) {
   const navigate = useNavigate();
@@ -50,69 +73,77 @@ export function WorkItemForm({ project }: WorkItemFormProps) {
 
     return (
       <section
-        className="rounded-2xl border border-amber-200 bg-amber-50 p-5 shadow-panel sm:p-7"
+        className="tone-warning rounded-xl p-5 sm:p-6"
         aria-labelledby="repository-verification-title"
       >
-        <p className="eyebrow text-amber-800">Repository protection</p>
-        <h2
-          id="repository-verification-title"
-          className="mt-1 text-xl font-semibold text-amber-950"
-        >
-          {isPending
-            ? "GitHub App verification is pending"
-            : "This repository connection is no longer active"}
-        </h2>
-        <p className="mt-3 max-w-2xl text-sm leading-6 text-amber-950" role="alert">
-          {isPending
-            ? "CodexForge cannot start repository analysis or create a work item until the GitHub App verifies access and the server marks this connection active."
-            : "CodexForge cannot start repository analysis or create a work item while this connection is revoked. Reconnect and verify the GitHub App first."}
-        </p>
+        <div className="flex items-start gap-3">
+          <AlertTriangleIcon className="mt-0.5 h-5 w-5 shrink-0" />
+          <div>
+            <p className="eyebrow">Repository protection</p>
+            <h2 id="repository-verification-title" className="mt-1 text-lg font-semibold text-body">
+              {isPending
+                ? "GitHub App verification is pending"
+                : "This repository connection is no longer active"}
+            </h2>
+            <p className="mt-2 max-w-2xl text-sm leading-6 opacity-90" role="alert">
+              {isPending
+                ? "CodexForge cannot start repository analysis or create a work item until the GitHub App verifies access and the server marks this connection active."
+                : "CodexForge cannot start repository analysis or create a work item while this connection is revoked. Reconnect and verify the GitHub App first."}
+            </p>
+          </div>
+        </div>
       </section>
     );
   }
 
+  const activeHint =
+    REQUEST_KIND_OPTIONS.find((option) => option.value === kind)?.hint ??
+    REQUEST_KIND_OPTIONS[0].hint;
+
   return (
-    <section
-      className="rounded-2xl border border-slate-200 bg-white p-5 shadow-panel sm:p-7"
-      aria-labelledby="new-work-item-title"
-    >
-      <div className="max-w-2xl">
-        <p className="eyebrow">New work item</p>
-        <h2 id="new-work-item-title" className="mt-1 text-xl font-semibold text-slate-950">
-          What should CodexForge investigate?
+    <section className="panel" aria-labelledby="new-work-item-title">
+      <div className="flex items-baseline justify-between gap-2">
+        <h2 id="new-work-item-title" className="text-base font-semibold text-body">
+          New work item
         </h2>
-        <p className="mt-2 text-sm leading-6 text-slate-600">
-          The first outcome is a repository-evidenced plan. Nothing is written to GitHub at this
-          stage.
-        </p>
+        <span className="text-xs text-muted">Plan first, gated PR</span>
       </div>
 
-      <form className="mt-6 grid gap-5" onSubmit={form.handleSubmit(onSubmit)} noValidate>
-        <div>
-          <label className="field-label" htmlFor="work-item-kind">
-            Request type
-          </label>
-          <select id="work-item-kind" className="field-control mt-1" {...form.register("kind")}>
-            <option value="feature">Feature request</option>
-            <option value="bug">Bug report</option>
-            <option value="failed_ci">Failed CI run</option>
-          </select>
-        </div>
+      <form
+        className="mt-4 grid gap-4"
+        aria-labelledby="new-work-item-title"
+        onSubmit={form.handleSubmit(onSubmit)}
+        noValidate
+      >
+        <fieldset className="space-y-1.5">
+          <legend className="field-label">Request type</legend>
+          <div className="segmented-track">
+            {REQUEST_KIND_OPTIONS.map((option) => (
+              <label key={option.value} className="segmented-option">
+                <input
+                  type="radio"
+                  value={option.value}
+                  className="sr-only"
+                  {...form.register("kind")}
+                />
+                <span>{option.label}</span>
+              </label>
+            ))}
+          </div>
+          <p className="field-help">{activeHint}</p>
+        </fieldset>
 
         <div>
           <label className="field-label" htmlFor="work-item-title">
-            Concise title
+            Title
           </label>
           <input
             id="work-item-title"
             className="field-control mt-1"
-            aria-describedby="work-item-title-help work-item-title-error"
-            placeholder="For example: Add retry feedback for failed repository analysis"
+            aria-describedby="work-item-title-error"
+            placeholder="e.g. Add format_order_summary helper in formatter.py"
             {...form.register("title")}
           />
-          <p id="work-item-title-help" className="field-help">
-            Include the user-visible outcome where possible.
-          </p>
           {form.formState.errors.title ? (
             <p id="work-item-title-error" className="field-error" role="alert">
               {form.formState.errors.title.message}
@@ -122,18 +153,17 @@ export function WorkItemForm({ project }: WorkItemFormProps) {
 
         <div>
           <label className="field-label" htmlFor="work-item-description">
-            Context and expected outcome
+            Details &amp; acceptance criteria
           </label>
           <textarea
             id="work-item-description"
-            className="field-control mt-1 min-h-36 resize-y"
+            className="field-control mt-1 min-h-32 resize-y"
             aria-describedby="work-item-description-help work-item-description-error"
-            placeholder="Describe the current behavior, desired outcome, affected users, and any constraints."
+            placeholder="Describe current behavior, expected outcome, and affected files."
             {...form.register("description")}
           />
           <p id="work-item-description-help" className="field-help">
-            Add logs, reproduction details, or acceptance criteria. Repository content is treated as
-            untrusted input.
+            Repository content is treated as untrusted evidence.
           </p>
           {form.formState.errors.description ? (
             <p id="work-item-description-error" className="field-error" role="alert">
@@ -151,6 +181,9 @@ export function WorkItemForm({ project }: WorkItemFormProps) {
               id="failed-ci-url"
               className="field-control mt-1"
               inputMode="url"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
               placeholder="https://github.com/owner/repository/actions/runs/..."
               {...form.register("failedCiUrl")}
             />
@@ -163,18 +196,15 @@ export function WorkItemForm({ project }: WorkItemFormProps) {
         ) : null}
 
         {submitMutation.isError ? (
-          <p className="rounded-xl bg-red-50 px-4 py-3 text-sm text-red-800" role="alert">
+          <p className="tone-danger rounded-md px-3.5 py-2.5 text-sm" role="alert">
             {submitMutation.error instanceof Error
               ? submitMutation.error.message
               : "The work item could not be created. Please retry."}
           </p>
         ) : null}
 
-        <div className="flex flex-col gap-3 border-t border-slate-100 pt-5 sm:flex-row sm:items-center sm:justify-between">
-          <p className="max-w-xl text-xs leading-5 text-slate-500">
-            Submitting starts read-only repository analysis and creates an approval gate for the
-            proposed plan.
-          </p>
+        <div className="surface-divider flex items-center justify-between gap-3 border-t pt-3.5">
+          <span className="text-xs text-muted">Queues Gate 1 plan approval</span>
           <button
             type="submit"
             className="button-primary shrink-0"

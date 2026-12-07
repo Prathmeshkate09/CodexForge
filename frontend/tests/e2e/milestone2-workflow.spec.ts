@@ -126,7 +126,18 @@ test("verifies GitHub App connection, shows recent work items and diffs, and reg
       await route.fulfill({
         status: 200,
         contentType: "application/json",
-        body: JSON.stringify([rejectedRun.work_item]),
+        body: JSON.stringify([
+          rejectedRun.work_item,
+          {
+            ...rejectedRun.work_item,
+            id: "wi-long-title",
+            kind: "failed_ci",
+            title: "Fix failing CI on PR #4: Add format_receipt_line helper in formatter.py",
+            status: "complete",
+            target_pr_number: 4,
+            current_run_id: "run-long-title",
+          },
+        ]),
       });
       return;
     }
@@ -167,7 +178,19 @@ test("verifies GitHub App connection, shows recent work items and diffs, and reg
   await expect(page.getByText("Active", { exact: true })).toBeVisible();
 
   await expect(page.getByRole("heading", { name: "Recent work items" })).toBeVisible();
-  await page.getByRole("link", { name: "Fix health endpoint" }).click();
+  const longRow = page.locator("article", { hasText: "Fix failing CI on PR #4" });
+  const longLinkBox = await longRow.getByRole("link").boundingBox();
+  const completeBadgeBox = await longRow.getByText("Complete", { exact: true }).boundingBox();
+  expect(longLinkBox).not.toBeNull();
+  expect(completeBadgeBox).not.toBeNull();
+  if (longLinkBox && completeBadgeBox) {
+    expect(longLinkBox.x + longLinkBox.width).toBeLessThanOrEqual(completeBadgeBox.x);
+  }
+  await page.getByRole("button", { name: "Switch to dark mode" }).click();
+  await expect(page.locator('meta[name="color-scheme"]')).toHaveAttribute("content", "dark");
+  await page.getByRole("button", { name: "Switch to light mode" }).click();
+
+  await page.getByRole("link", { name: /Fix health endpoint/ }).click();
 
   await expect(page).toHaveURL(/\/runs\/run-rejected$/);
   await expect(page.getByText("gpt-4o-mini")).toBeVisible();

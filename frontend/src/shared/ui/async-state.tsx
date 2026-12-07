@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 
 import { ApiError } from "../api/client";
+import { AlertTriangleIcon } from "./icons";
 
 interface StatePanelProps {
   title: string;
@@ -10,33 +11,32 @@ interface StatePanelProps {
 }
 
 function StatePanel({ title, children, action, tone = "default" }: StatePanelProps) {
-  const color = tone === "danger" ? "border-red-200 bg-red-50" : "border-slate-200 bg-white";
+  const surfaceClass = tone === "danger" ? "tone-danger rounded-xl p-6" : "panel";
 
   return (
-    <section
-      className={`rounded-2xl border p-7 shadow-panel ${color}`}
-      aria-labelledby="state-title"
-    >
-      <h2 id="state-title" className="text-lg font-semibold text-slate-950">
-        {title}
-      </h2>
-      <div className="mt-2 max-w-2xl text-sm leading-6 text-slate-600">{children}</div>
-      {action ? <div className="mt-5">{action}</div> : null}
+    <section className={surfaceClass} aria-labelledby="state-title">
+      <div className="flex items-start gap-3">
+        {tone === "danger" ? <AlertTriangleIcon className="mt-0.5 h-5 w-5 shrink-0" /> : null}
+        <div>
+          <h1 id="state-title" className="text-lg font-semibold text-body">
+            {title}
+          </h1>
+          <div className="mt-2 max-w-2xl text-sm leading-6 text-muted">{children}</div>
+          {action ? <div className="mt-5">{action}</div> : null}
+        </div>
+      </div>
     </section>
   );
 }
 
 export function LoadingState({ label = "Loading workspace…" }: { label?: string }) {
   return (
-    <div
-      className="flex items-center gap-3 rounded-2xl border border-slate-200 bg-white p-7 shadow-panel"
-      role="status"
-    >
+    <div className="panel flex items-center gap-3" role="status">
       <span
-        className="h-5 w-5 animate-spin rounded-full border-2 border-slate-300 border-t-indigo-600"
+        className="h-4 w-4 animate-spin rounded-full border-2 border-slate-400/40 border-t-[var(--cf-accent)]"
         aria-hidden="true"
       />
-      <span className="text-sm font-medium text-slate-700">{label}</span>
+      <span className="text-sm font-medium text-muted">{label}</span>
     </div>
   );
 }
@@ -59,7 +59,7 @@ export function ErrorState({ error, onRetry }: { error: unknown; onRetry?: () =>
     >
       <p role="alert">{message}</p>
       {requestId ? (
-        <p className="mt-2 text-xs text-slate-500">Support reference: {requestId}</p>
+        <p className="mt-2 font-mono text-xs opacity-80">Support reference: {requestId}</p>
       ) : null}
     </StatePanel>
   );
