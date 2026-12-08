@@ -1,6 +1,6 @@
 # CodexForge API
 
-The FastAPI service manages authorization-scoped workflow state, approvals, audit records, idempotency, and safe orchestration metadata. It does not execute model-produced shell commands, call GitHub, create a branch/PR, merge, deploy, or run migrations automatically at startup.
+The FastAPI service manages authorization-scoped workflow state, approvals, audit records, idempotency, job dispatch (`JobDispatcher`), and Gate 2 constrained GitHub Draft PR writes. It does not execute model-produced shell commands, auto-merge, deploy, or run migrations automatically at startup.
 
 ## Local configuration and startup
 
@@ -29,6 +29,6 @@ Place only that short-lived token in ignored `frontend/.env.local` as `VITE_DEV_
 
 ## Approval boundary
 
-`POST /api/v1/runs/{run_id}/pull-request-approval` records an explicit decision only. A future, separately reviewed worker and GitHub service are required before any repository write can occur.
+`POST /api/v1/runs/{run_id}/pull-request-approval` records the explicit Gate 2 decision bound to the current run's pinned commit and immutable patch/evidence digests, and—when approved—triggers constrained GitHub branch and Draft PR creation (or repair commit push).
 
 Each approval is valid only for its exact current work run, a canonical full repository commit ID (40-character SHA-1 or 64-character SHA-256), and immutable artifact SHA-256. Worker-only transition methods require all three to match. Retrying/resetting supersedes the prior approval-capable run, so an old approval cannot authorize a later plan, patch, branch, or pull request.

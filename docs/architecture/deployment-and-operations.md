@@ -8,10 +8,10 @@ CodexForge uses separate development, staging, and production environments. Loca
 | --- | --- | --- |
 | SPA | Nginx container (Vite is optional host-only tooling) | Firebase Hosting |
 | API | FastAPI container | Cloud Run |
-| Worker | Not implemented | Disabled until a task receiver and isolation policy are implemented/reviewed |
+| Worker | `codexforge-worker` + `codexforge-sandbox-runner` (`codexforge-sandbox:local`) | Cloud Run worker (`enable_worker_service`, OIDC `/internal/tasks/execute`) |
 | PostgreSQL | Docker Compose | Cloud SQL PostgreSQL |
 | Redis | Docker Compose | Memorystore Redis |
-| Durable jobs | Test doubles only | Cloud Tasks after receiver implementation |
+| Durable jobs | Redis Streams (`RedisStreamJobDispatcher`) | Cloud Tasks (`CloudTasksJobDispatcher`) |
 | Artifacts | None yet | Private Cloud Storage after artifact policy implementation |
 | Secrets | Ignored `.env` | Secret Manager |
 
@@ -46,7 +46,7 @@ a `VITE_DEV_BEARER_TOKEN`.
 
 1. Choose isolated GCP project(s), region, budget alerts, audit-log retention, domain/DNS ownership, data retention, and a private Terraform state bucket.
 2. Create a Firebase project and enable Google sign-in. Record the exact Firebase project ID, issuer, audience, JWKS URL, authorized domains, and Hosting origins.
-3. Review the GitHub App scopes, callback URL, webhook secret, installation policy, and repository ownership model. Do not make a project `active` until callback verification exists.
+3. Review the GitHub App scopes, callback URL, webhook secret, installation policy, and repository ownership model; keep pending projects blocked until verified via `POST /projects/{id}/verify-github` or signed installation webhooks.
 4. Supply non-secret Terraform variables through an ignored `terraform.tfvars` and write secret values directly to Secret Manager through an approved process. Never put secret versions in Terraform state or source.
 5. Build/scanner-check immutable image digests. Run a reviewed migration job before promotion; application startup must not run migrations.
 6. Run `terraform plan` behind a protected GitHub Environment. The included workflow intentionally never applies Terraform or deploys a Cloud Run revision.

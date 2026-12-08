@@ -44,7 +44,7 @@ DRAFT -> SNAPSHOT_PINNED -> PLAN_AWAITING_APPROVAL -> PATCH_READY
 Any permitted non-terminal state may transition to FAILED or CANCELLED.
 ```
 
-The current API only creates the initial queued plan run and records approvals once a future worker has completed a valid run. It does not move work items through the full graph by itself.
+Approved Stage 1 transitions dispatch background patch generation and sandbox checks (`DockerSandboxCheckRunner` or `StaticCheckRunner`), and Gate 2 approvals revalidate immutable digests immediately before GitHub writes.
 
 Approval is a capability check, not a work-item boolean:
 
@@ -61,9 +61,9 @@ See [ADR-0004](../adr/0004-immutable-run-bound-approvals.md) and the [workflow f
 | Boundary | Required control |
 | --- | --- |
 | Browser -> API | Firebase/OIDC issuer, audience, signature, expiry validation; explicit CORS allowlist; rate limits; safe error handling. |
-| API -> GitHub | Future GitHub App installation verification, owner/repository/commit validation, short-lived server-side tokens, approval revalidation immediately before a write. |
-| API/worker -> model | Future server-mediated Responses API with strict tool schemas, redacted/bounded evidence, call correlation, safety identifier, and no shell/GitHub/cloud capability. |
-| Worker -> workspace | Future ephemeral isolation, allowed checkout/ref, command profile, resource/network limits, cancellation checks, artifact redaction. |
+| API -> GitHub | GitHub App installation verification, owner/repository/commit validation, short-lived server-side tokens, approval revalidation immediately before a write. |
+| API/worker -> model | Server-mediated OpenAI Responses / Gemini boundary with strict structured JSON schemas, redacted/bounded evidence, call correlation, safety identifier, and no shell/GitHub/cloud capability. |
+| Worker -> workspace | Ephemeral `--network=none --read-only` sandbox isolation, allowed checkout/ref, allowlisted `ruff`/`pytest` command profiles, resource/network limits, cancellation checks, and output redaction. |
 | Service -> cloud | Least-privilege per-service account, Secret Manager, private data paths, immutable artifacts, audit logs. |
 
 ## Capacity baseline

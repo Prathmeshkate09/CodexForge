@@ -6,15 +6,19 @@ It is not an official OpenAI product.
 
 ## What is implemented now
 
-This first vertical slice is safe to run locally:
+The end-to-end approval-first developer workflow is runnable locally and backed by isolated services:
 
-- a React/Vite frontend with Firebase Google sign-in support and a local development-token mode;
-- an async FastAPI API with JWT verification, authorization-scoped repository/work-item access, correlation IDs, rate limiting, and safe errors;
-- PostgreSQL persistence and an Alembic initial migration for repositories, work items, workflow runs, approvals, audit events, and idempotency records;
-- an approval state machine in which an approval is bound to the exact current run, pinned commit SHA, and immutable artifact digest; and
+- a Light/Dark, two-column React/Vite frontend with Firebase Google sign-in support and a local development-token mode;
+- an async FastAPI API with JWT verification, subject-scoped repository/work-item access, correlation IDs, rate limiting, idempotency, and safe errors;
+- PostgreSQL persistence and Alembic migrations for repositories, work items, workflow runs, approvals, audit events, and idempotency records;
+- GitHub App RS256 authentication, installation verification (`POST /projects/{id}/verify-github`), and HMAC-verified GitHub webhooks;
+- redacted repository/failed-CI evidence collection plus OpenAI Responses API / Gemini compatibility planning and unified-diff patch generation;
+- durable job separation via `JobDispatcher` (Redis Streams + `codexforge-worker` locally, Cloud Tasks + OIDC `/internal/tasks/execute` receiver in GCP);
+- air-gapped sandbox check execution via `codexforge-sandbox-runner` running allowlisted `ruff`/`pytest` checks inside ephemeral `--network=none --read-only` containers;
+- server-bound Gate 1 (plan) and Gate 2 (branch + Draft PR / CI repair commit) approvals bound to exact run ID, pinned commit SHA, and immutable artifact SHA-256; and
 - Docker, CI, Firebase Hosting, Terraform, Cloud Run, Cloud SQL, Redis, Cloud Tasks, Secret Manager, and GitHub Actions/WIF foundations.
 
-Repository access is deliberately not enabled yet. A manually entered repository remains `pending` until a future GitHub App verification callback activates it, and pending projects cannot create work items. No current route invokes a model, executes shell commands, writes to GitHub, creates a branch, opens a PR, merges, deploys, or runs migrations automatically at startup.
+Pending repositories remain blocked from creating work items until verified by the GitHub App callback, and CodexForge still never auto-merges, deploys, rotates credentials, or executes model-generated shell commands on the host. Private GCS artifact storage, Cloud Run Jobs sandbox invocation, and real-time SSE streaming remain planned.
 
 ## Product boundary
 
@@ -36,7 +40,7 @@ Repository files, CI output, issue text, comments, and model output are untruste
 
 ## Local development
 
-Docker Desktop is the supported local runtime. PostgreSQL, Redis, the migration job, FastAPI, and the Nginx frontend all run in the isolated `codexforge` Compose project; no local PostgreSQL installation is needed.
+Docker Desktop is the supported local runtime. PostgreSQL, Redis, migrations, the sandbox image builder, `sandbox-runner`, `worker`, FastAPI, and the Nginx frontend all run in the isolated `codexforge` Compose project; no local PostgreSQL installation is needed.
 
 1. Start Docker Desktop, then create one ignored Docker configuration file from the repository root:
 

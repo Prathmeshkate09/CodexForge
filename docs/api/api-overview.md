@@ -2,7 +2,7 @@
 
 ## Status
 
-The routes in the first table are implemented by the FastAPI service and described by its OpenAPI document. Milestone 2 implements GitHub App installation lookup & webhook verification, repository evidence & failed CI log collection, OpenAI Responses API (`responses.create`) planning and patch generation, in-memory static syntax/policy checking (`StaticCheckRunner`), and Gate 2 constrained branch + Draft PR creation. Ephemeral container test execution, Cloud Tasks dispatch, and SSE streaming remain deferred to Milestone 3.
+The routes in the first table are implemented by the FastAPI service and described by its OpenAPI document. They cover GitHub App installation lookup & webhook verification, repository evidence & failed CI log collection, OpenAI Responses / Gemini compatibility planning and patch generation, isolated sandbox (`DockerSandboxCheckRunner`) and fallback static checking (`StaticCheckRunner`), Redis Streams / Cloud Tasks OIDC task dispatch (`/internal/tasks/execute`), Gate 2 constrained branch + Draft PR creation, and PR CI inspection/repair. Cloud Run Jobs sandbox invocation, private GCS build artifact storage, and SSE streaming remain deferred to subsequent milestones.
 
 ## Conventions
 
@@ -30,7 +30,7 @@ The routes in the first table are implemented by the FastAPI service and describ
 | `/api/v1/runs/{run_id}` | `GET` | Bearer | Returns one caller-owned run, `model_name`, plan, unified `file_patches`, `check_evidence`, approval gates, PR link, and audit timeline. |
 | `/api/v1/runs/{run_id}/generate-plan` | `POST` | Bearer | Synchronously triggers or retries evidence collection and plan generation for a queued run. |
 | `/api/v1/runs/{run_id}/retry-plan` | `POST` | Bearer | Supersedes a rejected, failed, or stalled draft run and queues/dispatches a fresh planning run. |
-| `/api/v1/runs/{run_id}/generate-patch` | `POST` | Bearer | Runs OpenAI patch generation and `StaticCheckRunner` after Gate 1 approval. |
+| `/api/v1/runs/{run_id}/generate-patch` | `POST` | Bearer | Runs LLM patch generation and configured `CheckRunner` (`DockerSandboxCheckRunner` or `StaticCheckRunner`) after Gate 1 approval. |
 | `/api/v1/runs/{run_id}/plan-approval` | `POST` | Bearer | Records Gate 1 approval/rejection against pinned commit + plan digest and auto-dispatches background patch generation on approval. |
 | `/api/v1/runs/{run_id}/pull-request-approval` | `POST` | Bearer | Records Gate 2 approval against immutable evidence and triggers constrained branch + Draft PR creation (or pushes a repair commit to an existing PR branch) on GitHub. |
 | `/api/v1/runs/{run_id}/sync-pr` | `POST` | Bearer | Retries/syncs Draft PR creation or follow-up PR commit push after Gate 2 approval. |
