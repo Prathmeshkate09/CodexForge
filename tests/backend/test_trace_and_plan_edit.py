@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db_session, get_rate_limited_principal
@@ -111,7 +112,11 @@ async def test_planning_and_patch_workers_record_ordered_redacted_trace_events(
         ],
         model_name="gemini-3-flash-preview",
     )
-    settings = Settings(environment="test", sandbox_auto_repair_attempts=1)
+    settings = Settings(
+        environment="test",
+        jwt_secret=SecretStr("test-jwt-secret-at-least-32-characters-1234"),
+        sandbox_auto_repair_attempts=1,
+    )
 
     plan_result = await PlanningWorkerService(
         session,
