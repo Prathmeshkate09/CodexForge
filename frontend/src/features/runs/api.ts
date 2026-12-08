@@ -3,6 +3,7 @@ import type {
   CreateWorkItemResponse,
   ExecutionRun,
   PlanApprovalRequest,
+  PlanUpdateRequest,
   PullRequestApprovalRequest,
   PullRequestStatus,
 } from "../../shared/api/contracts";
@@ -36,6 +37,13 @@ export function getPullRequestStatus(runId: string): Promise<PullRequestStatus> 
 export function repairPullRequest(runId: string): Promise<CreateWorkItemResponse> {
   return apiFetch<CreateWorkItemResponse>(`/runs/${encodeURIComponent(runId)}/repair-pr`, {
     method: "POST",
+  });
+}
+
+export function updateRunPlan(runId: string, request: PlanUpdateRequest): Promise<ExecutionRun> {
+  return apiFetch<ExecutionRun>(`/runs/${encodeURIComponent(runId)}/plan`, {
+    method: "PUT",
+    body: JSON.stringify(request),
   });
 }
 

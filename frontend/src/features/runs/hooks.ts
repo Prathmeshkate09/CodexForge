@@ -1,6 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import type { PlanApprovalRequest, PullRequestApprovalRequest } from "../../shared/api/contracts";
+import type {
+  PlanApprovalRequest,
+  PlanUpdateRequest,
+  PullRequestApprovalRequest,
+} from "../../shared/api/contracts";
 import {
   approvePullRequestCreation,
   decidePlanApproval,
@@ -10,6 +14,7 @@ import {
   getRun,
   repairPullRequest,
   retryPlan,
+  updateRunPlan,
 } from "./api";
 
 export const runQueryKey = (runId: string) => ["runs", runId] as const;
@@ -22,7 +27,28 @@ export function useRun(runId: string, enabled: boolean) {
     enabled: Boolean(runId) && enabled,
     refetchInterval: (query) => {
       const run = query.state.data;
-      return run && ["complete", "failed", "cancelled"].includes(run.status) ? false : 3_000;
+      if (!run || ["complete", "failed", "cancelled"].includes(run.status)) {
+        return run ? false : 2_000;
+      }
+      if (
+        ["draft", "snapshot_pinned", "patch_ready", "checks_queued", "checks_running"].includes(
+          run.status,
+        )
+      ) {
+        return 2_000;
+      }
+      return 4_000;
+    },
+  });
+}
+
+export function useUpdateRunPlan(runId: string) {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: (request: PlanUpdateRequest) => updateRunPlan(runId, request),
+    onSuccess: (run) => {
+      queryClient.setQueryData(runQueryKey(runId), run);
     },
   });
 }

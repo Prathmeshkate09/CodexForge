@@ -127,27 +127,43 @@ async def run_worker_loop(settings: Settings | None = None) -> None:
         )
 
         semaphore = asyncio.Semaphore(4)
+        in_flight: set[asyncio.Task[None]] = set()
+        in_flight_ids: set[str] = set()
 
         async def _run_message(
             msg_id: str,
             msg_fields: dict[str, Any],
             delivery_count: int,
         ) -> None:
-            async with semaphore:
-                await process_stream_message(
-                    redis_client=redis_client,
-                    database=database,
-                    settings=settings,
-                    stream=settings.redis_job_stream,
-                    group=settings.redis_job_group,
-                    dlq_stream=settings.redis_job_dlq_stream,
-                    message_id=msg_id,
-                    fields=msg_fields,
-                    max_attempts=settings.job_max_attempts,
-                    delivery_count=delivery_count,
-                )
+            try:
+                async with semaphore:
+                    await process_stream_message(
+                        redis_client=redis_client,
+                        database=database,
+                        settings=settings,
+                        stream=settings.redis_job_stream,
+                        group=settings.redis_job_group,
+                        dlq_stream=settings.redis_job_dlq_stream,
+                        message_id=msg_id,
+                        fields=msg_fields,
+                        max_attempts=settings.job_max_attempts,
+                        delivery_count=delivery_count,
+                    )
+            finally:
+                in_flight_ids.discard(msg_id)
 
-        in_flight: set[asyncio.Task[None]] = set()
+        def _schedule_message(
+            msg_id: str,
+            msg_fields: dict[str, Any],
+            delivery_count: int,
+        ) -> None:
+            if msg_id in in_flight_ids:
+                return
+            in_flight_ids.add(msg_id)
+            task = asyncio.create_task(_run_message(msg_id, msg_fields, delivery_count))
+            in_flight.add(task)
+            task.add_done_callback(in_flight.discard)
+
         next_claim_id = "0-0"
 
         while not stop_event.is_set():
@@ -165,6 +181,8 @@ async def run_worker_loop(settings: Settings | None = None) -> None:
                 if isinstance(claimed, (list, tuple)) and len(claimed) >= 2:
                     next_claim_id = str(claimed[0])
                     for msg_id, msg_fields in claimed[1]:
+                        if msg_id in in_flight_ids:
+                            continue
                         pending_info = await redis_client.xpending_range(
                             settings.redis_job_stream,
                             settings.redis_job_group,
@@ -175,9 +193,7 @@ async def run_worker_loop(settings: Settings | None = None) -> None:
                         deliveries = (
                             int(pending_info[0].get("times_delivered", 2)) if pending_info else 2
                         )
-                        task = asyncio.create_task(_run_message(msg_id, msg_fields, deliveries))
-                        in_flight.add(task)
-                        task.add_done_callback(in_flight.discard)
+                        _schedule_message(msg_id, msg_fields, deliveries)
 
                 entries = await redis_client.xreadgroup(
                     settings.redis_job_group,
@@ -188,9 +204,7 @@ async def run_worker_loop(settings: Settings | None = None) -> None:
                 )
                 for _stream_name, messages in entries:
                     for msg_id, msg_fields in messages:
-                        task = asyncio.create_task(_run_message(msg_id, msg_fields, 1))
-                        in_flight.add(task)
-                        task.add_done_callback(in_flight.discard)
+                        _schedule_message(msg_id, msg_fields, 1)
             except Exception:
                 logger.exception("Worker loop error; retrying shortly")
                 await asyncio.sleep(2.0)

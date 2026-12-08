@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import re
 import uuid
@@ -27,10 +29,13 @@ from app.schemas.workflow import (
     ExecutionRunRead,
     FilePatchRead,
     PlanApprovalRequest,
+    PlanStepRead,
+    PlanUpdateRequest,
     ProjectCreate,
     ProjectRead,
     PullRequestApprovalRequest,
     PullRequestStatusRead,
+    RunTraceEventRead,
     WorkItemCreate,
     WorkItemRead,
     WorkItemSubmission,
@@ -405,7 +410,15 @@ class WorkflowService:
     ) -> None:
         """Mark an active run and non-terminal work item failed after an unhandled worker error."""
         run = await self._require_locked_run(run_id, actor_subject)
-        run.status = RunStatus.FAILED
+        existing_plan_approval = await self._repository.get_approval(run.id, ApprovalAction.PLAN)
+        keep_approved_plan_run = (
+            run.stage is RunStage.PLAN
+            and run.status is RunStatus.SUCCEEDED
+            and existing_plan_approval is not None
+            and existing_plan_approval.decision is ApprovalDecision.APPROVED
+        )
+        if not keep_approved_plan_run:
+            run.status = RunStatus.FAILED
         run.result_summary = reason[:1000]
         if run.work_item.status in {
             WorkItemStatus.DRAFT,
@@ -470,8 +483,137 @@ class WorkflowService:
         )
         return await self._execution_run_read(new_run, work_item)
 
+    async def queue_patch_generation(
+        self,
+        run_id: uuid.UUID,
+        *,
+        actor_subject: str,
+        correlation_id: str,
+    ) -> ExecutionRunRead:
+        """Validate Gate 1 approval and queue background patch generation on the worker."""
+
+        run = await self._require_locked_run(run_id, actor_subject)
+        if (
+            run.stage is not RunStage.PLAN
+            or not run.is_current
+            or run.status is not RunStatus.SUCCEEDED
+        ):
+            raise ConflictError("Patch generation requires a completed current planning run.")
+        if run.work_item.status not in {
+            WorkItemStatus.PLAN_AWAITING_APPROVAL,
+            WorkItemStatus.FAILED,
+        }:
+            raise ConflictError("Patch generation is not available in the current work item state.")
+
+        await self.transition_work_item_for_worker(
+            run.work_item.id,
+            target=WorkItemStatus.PATCH_READY,
+            actor_subject=actor_subject,
+            correlation_id=correlation_id,
+            authorization_run_id=run.id,
+        )
+        self._repository.add_audit_event(
+            actor_subject=actor_subject,
+            action="run.patch_queued",
+            entity_type="run",
+            entity_id=run.id,
+            correlation_id=correlation_id,
+            details={"work_item_id": str(run.work_item.id)},
+        )
+        await self._repository.flush()
+        await self._repository.session.refresh(run)
+        return await self._execution_run_read(run, run.work_item)
+
     async def get_execution_run(self, run_id: uuid.UUID, *, actor_subject: str) -> ExecutionRunRead:
         run = await self._require_run(run_id, actor_subject)
+        return await self._execution_run_read(run, run.work_item)
+
+    async def update_run_plan(
+        self,
+        run_id: uuid.UUID,
+        request: PlanUpdateRequest,
+        *,
+        actor_subject: str,
+        correlation_id: str,
+    ) -> ExecutionRunRead:
+        run = await self._require_locked_run(run_id, actor_subject)
+        if run.stage is not RunStage.PLAN or run.status is not RunStatus.SUCCEEDED:
+            raise ConflictError("A plan can only be edited after planning has succeeded.")
+        if run.work_item.status is not WorkItemStatus.PLAN_AWAITING_APPROVAL:
+            raise ConflictError("This work item is not waiting for plan approval.")
+
+        existing_approval = await self._repository.get_approval(run.id, ApprovalAction.PLAN)
+        if existing_approval is not None:
+            raise ConflictError("A Gate 1 decision has already been recorded for this run.")
+
+        existing_plan_data: EvidenceBackedPlanRead | None = None
+        remaining_items: list[dict[str, Any]] = []
+        for item in run.provider_output_items or []:
+            if isinstance(item, dict) and item.get("type") == "plan" and existing_plan_data is None:
+                content = item.get("content")
+                if isinstance(content, dict):
+                    try:
+                        existing_plan_data = EvidenceBackedPlanRead.model_validate(content)
+                    except Exception:
+                        existing_plan_data = None
+            elif isinstance(item, dict):
+                remaining_items.append(item)
+
+        if existing_plan_data is None:
+            raise ConflictError("No generated plan was found for this run.")
+
+        seen_ids: set[str] = set()
+        updated_steps: list[PlanStepRead] = []
+        for idx, step in enumerate(request.steps, start=1):
+            candidate_id = (step.id or "").strip() or f"step-{idx}"
+            if candidate_id in seen_ids:
+                candidate_id = f"step-{idx}"
+            seen_ids.add(candidate_id)
+            updated_steps.append(
+                PlanStepRead(
+                    id=candidate_id,
+                    title=step.title,
+                    rationale=step.rationale,
+                    affected_paths=step.affected_paths,
+                )
+            )
+
+        updated_plan = EvidenceBackedPlanRead(
+            summary=request.summary,
+            steps=updated_steps,
+            evidence=existing_plan_data.evidence,
+            risk_notes=request.risk_notes,
+            rollback_notes=request.rollback_notes,
+        )
+        canonical_json = json.dumps(
+            updated_plan.model_dump(mode="json"),
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        artifact_sha256 = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+
+        run.provider_output_items = [
+            {"type": "plan", "content": updated_plan.model_dump(mode="json")},
+            *remaining_items,
+        ]
+        run.approval_artifact_sha256 = artifact_sha256
+        run.result_summary = updated_plan.summary
+
+        unique_paths = sorted({path for step in updated_plan.steps for path in step.affected_paths})
+        self._repository.add_audit_event(
+            actor_subject=actor_subject,
+            action="run.plan_edited",
+            entity_type="run",
+            entity_id=run.id,
+            correlation_id=correlation_id,
+            details={
+                "approval_artifact_sha256": artifact_sha256,
+                "steps_count": len(updated_plan.steps),
+                "affected_paths_count": len(unique_paths),
+            },
+        )
+        await self._repository.flush()
+        await self._repository.session.refresh(run)
         return await self._execution_run_read(run, run.work_item)
 
     async def record_plan_approval(
@@ -1094,6 +1236,19 @@ class WorkflowService:
         approvals = await self._repository.list_approvals(run.id)
         approval_by_action = {approval.action: approval for approval in approvals}
         events = await self._repository.list_audit_events([work_item.id, run.id])
+        lifecycle_events: list[AuditEvent] = []
+        trace_pairs: list[tuple[tuple[Any, int, str], RunTraceEventRead]] = []
+        for event in events:
+            if event.action.startswith("run.trace."):
+                trace_item = self._trace_event(event)
+                if trace_item is not None:
+                    trace_pairs.append(
+                        ((event.created_at, trace_item.seq, trace_item.id), trace_item)
+                    )
+            else:
+                lifecycle_events.append(event)
+        trace_pairs.sort(key=lambda pair: pair[0])
+        trace_events = [pair[1] for pair in trace_pairs]
         plan_data: EvidenceBackedPlanRead | None = None
         patch_summary: str | None = run.result_summary
         changed_paths: list[str] = []
@@ -1154,7 +1309,8 @@ class WorkflowService:
                 pending=work_item.status
                 in {WorkItemStatus.REVIEW_READY, WorkItemStatus.PR_AWAITING_APPROVAL},
             ),
-            timeline=[self._timeline_event(event) for event in events],
+            timeline=[self._timeline_event(event) for event in lifecycle_events],
+            trace_events=trace_events,
             patch_summary=patch_summary,
             changed_paths=changed_paths,
             file_patches=file_patches,
@@ -1206,12 +1362,58 @@ class WorkflowService:
         )
 
     @staticmethod
+    def _trace_event(event: AuditEvent) -> RunTraceEventRead | None:
+        details = event.details if isinstance(event.details, dict) else {}
+        stage = details.get("stage")
+        if stage not in {"plan", "patch", "sandbox"}:
+            return None
+        state = details.get("state")
+        resolved_state: Literal["running", "complete", "failed"] = (
+            state if state in {"running", "complete", "failed"} else "complete"
+        )
+        raw_paths = details.get("paths")
+        paths = (
+            [str(path) for path in raw_paths if isinstance(path, str)]
+            if isinstance(raw_paths, list)
+            else []
+        )
+        raw_seq = details.get("seq")
+        seq = raw_seq if isinstance(raw_seq, int) else 0
+        raw_attempt = details.get("attempt")
+        attempt = raw_attempt if isinstance(raw_attempt, int) else None
+        raw_model = details.get("model_name")
+        model_name = str(raw_model) if isinstance(raw_model, str) and raw_model else None
+
+        return RunTraceEventRead(
+            id=str(event.id),
+            occurred_at=event.created_at,
+            seq=seq,
+            stage=stage,
+            step_type=str(details.get("step_type") or event.action.removeprefix("run.trace.")),
+            title=str(details.get("title") or event.action),
+            detail=str(details.get("detail") or ""),
+            paths=paths,
+            model_name=model_name,
+            attempt=attempt,
+            state=resolved_state,
+        )
+
+    @staticmethod
     def _timeline_event(event: AuditEvent) -> dict[str, object]:
         # Audit events are the server source of truth for this user-visible timeline.
+        details = event.details if isinstance(event.details, dict) else {}
+        detail = "Recorded by CodexForge."
+        if event.action == "run.plan_edited":
+            steps_count = details.get("steps_count")
+            detail = (
+                f"Plan updated before Gate 1 approval ({steps_count} step(s))."
+                if isinstance(steps_count, int)
+                else "Plan updated before Gate 1 approval."
+            )
         return {
             "id": str(event.id),
             "occurred_at": event.created_at,
             "title": event.action.replace(".", " ").replace("_", " ").title(),
-            "detail": "Recorded by CodexForge.",
+            "detail": detail,
             "state": "complete",
         }

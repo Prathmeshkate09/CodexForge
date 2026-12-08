@@ -10,7 +10,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings
 from app.core.errors import ConflictError
 from app.core.github_client import GitHubClient, is_path_redacted
-from app.domain.workflow import ApprovalAction, ApprovalDecision, WorkItemStatus
+from app.db.session import Database
+from app.domain.workflow import ApprovalAction, ApprovalDecision, RunStage, WorkItemStatus
 from app.schemas.workflow import ExecutionRunRead
 from app.services.check_runner import (
     CheckRunner,
@@ -18,6 +19,7 @@ from app.services.check_runner import (
     build_check_runner,
 )
 from app.services.openai_responses import StructuredJsonProvider, create_llm_provider
+from app.services.trace import RunTraceRecorder
 from app.services.workflow import WorkflowService
 
 logger = logging.getLogger(__name__)
@@ -62,12 +64,14 @@ class PatchWorkerService:
         github_client: GitHubClient | None = None,
         responses_provider: StructuredJsonProvider | None = None,
         check_runner: CheckRunner | None = None,
+        trace_database: Database | None = None,
     ) -> None:
         self._session = session
         self._settings = settings
         self._github_client = github_client or GitHubClient(settings)
         self._responses_provider = responses_provider
         self._check_runner: CheckRunner = check_runner or build_check_runner(settings)
+        self._trace_database = trace_database
         self._workflow = WorkflowService(session)
 
     async def execute_patch_worker(
@@ -79,7 +83,23 @@ class PatchWorkerService:
     ) -> ExecutionRunRead:
         run = await self._workflow._require_locked_run(run_id, actor_subject)
         work_item = run.work_item
+        if work_item.status in {
+            WorkItemStatus.CHECKS_QUEUED,
+            WorkItemStatus.CHECKS_RUNNING,
+            WorkItemStatus.REVIEW_READY,
+            WorkItemStatus.PR_AWAITING_APPROVAL,
+            WorkItemStatus.COMPLETE,
+        }:
+            return await self._workflow.get_execution_run(run.id, actor_subject=actor_subject)
         project = work_item.repository
+
+        tracer = RunTraceRecorder(
+            run_id=run.id,
+            actor_subject=actor_subject,
+            correlation_id=correlation_id,
+            fallback_session=self._session,
+            database=self._trace_database,
+        )
 
         # 1. Verify Gate 1 Plan approval
         approvals = await self._workflow._repository.list_approvals(run.id)
@@ -90,14 +110,23 @@ class PatchWorkerService:
         if not has_plan_approval:
             raise ConflictError("Patch generation requires an approved plan (Gate 1).")
 
-        # 2. Transition work item to PATCH_READY (enforces _require_approved_gate in DB)
-        await self._workflow.transition_work_item_for_worker(
-            work_item.id,
-            target=WorkItemStatus.PATCH_READY,
-            actor_subject=actor_subject,
-            correlation_id=correlation_id,
-            authorization_run_id=run.id,
-        )
+        # 2. Enforce immutable Gate 1 approval binding & enter PATCH_READY when coming from
+        #    PLAN_AWAITING_APPROVAL or FAILED (queue_patch_generation may pre-enter PATCH_READY).
+        if work_item.status is WorkItemStatus.PATCH_READY:
+            await self._workflow._require_approved_gate(
+                work_item_id=work_item.id,
+                run_id=run.id,
+                expected_stage=RunStage.PLAN,
+                action=ApprovalAction.PLAN,
+            )
+        else:
+            await self._workflow.transition_work_item_for_worker(
+                work_item.id,
+                target=WorkItemStatus.PATCH_READY,
+                actor_subject=actor_subject,
+                correlation_id=correlation_id,
+                authorization_run_id=run.id,
+            )
 
         # 3. Fetch bounded file contents for approved plan paths
         base_files: dict[str, str] = {}
@@ -135,7 +164,28 @@ class PatchWorkerService:
                 except Exception as exc:  # noqa: S112
                     logger.debug("Skipping unavailable target file %s: %s", path, exc)
 
+        await tracer.emit(
+            stage="patch",
+            step_type="fetching_files",
+            title=f"Loaded {len(base_files)} approved target file(s)",
+            detail=(
+                "Fetched bounded snapshots from pinned commit for approved plan paths."
+                if base_files
+                else "No editable source files were fetched from the approved paths."
+            ),
+            paths=list(base_files.keys()),
+        )
+
         # 4. Generate candidate patch edits via configured LLM provider
+        await tracer.emit(
+            stage="patch",
+            step_type="model_patching",
+            title="Generating code edits",
+            detail="Synthesizing minimal unified-diff changes scoped strictly to loaded files.",
+            paths=list(base_files.keys()),
+            model_name=run.model_name,
+            state="running",
+        )
         patch_summary, patch_files, file_patches, ai_error = await self._generate_patch_edits(
             actor_subject=actor_subject,
             work_item_title=work_item.title,
@@ -143,6 +193,19 @@ class PatchWorkerService:
             plan_content=plan_content,
             base_files=base_files,
             check_feedback=prior_check_feedback,
+        )
+        await tracer.emit(
+            stage="patch",
+            step_type="patch_edits_ready",
+            title=(
+                "Patch generation failed"
+                if ai_error is not None
+                else f"Prepared edits for {len(patch_files)} file(s)"
+            ),
+            detail=ai_error or patch_summary,
+            paths=sorted(patch_files.keys()),
+            model_name=run.model_name,
+            state="failed" if ai_error is not None else "complete",
         )
 
         # 5. Transition to CHECKS_QUEUED -> CHECKS_RUNNING and run CheckRunner
@@ -171,10 +234,29 @@ class PatchWorkerService:
                 }
             ]
         else:
+            await tracer.emit(
+                stage="sandbox",
+                step_type="running_checks",
+                title="Running isolated verification checks",
+                detail="Validating path/secret policies, syntax, lint, and tests inside sandbox.",
+                paths=sorted(patch_files.keys()),
+                attempt=0,
+                state="running",
+            )
             check_evidence = await self._check_runner.run_checks(
                 changed_files=patch_files,
                 base_files=base_files,
                 repo_snapshot=repo_snapshot,
+            )
+            initial_failed = any(c.get("outcome") == "failed" for c in check_evidence)
+            await tracer.emit(
+                stage="sandbox",
+                step_type="checks_result",
+                title="Verification check results",
+                detail=self._format_check_outcomes(check_evidence),
+                paths=sorted(patch_files.keys()),
+                attempt=0,
+                state="failed" if initial_failed else "complete",
             )
             for _attempt in range(self._settings.sandbox_auto_repair_attempts):
                 failed_feedback = self._format_failed_checks(check_evidence)
@@ -186,6 +268,17 @@ class PatchWorkerService:
                     for c in check_evidence
                 ):
                     break
+                attempt_num = _attempt + 1
+                await tracer.emit(
+                    stage="patch",
+                    step_type="auto_repair",
+                    title=f"Auto-repair pass #{attempt_num}",
+                    detail=failed_feedback,
+                    paths=sorted(patch_files.keys()),
+                    model_name=run.model_name,
+                    attempt=attempt_num,
+                    state="running",
+                )
                 repaired_summary, repaired_files, repaired_diffs, repair_err = (
                     await self._generate_patch_edits(
                         actor_subject=actor_subject,
@@ -198,6 +291,16 @@ class PatchWorkerService:
                     )
                 )
                 if repair_err is not None or not repaired_files:
+                    await tracer.emit(
+                        stage="patch",
+                        step_type="auto_repair_stopped",
+                        title=f"Auto-repair pass #{attempt_num} produced no update",
+                        detail=repair_err or "Model returned unchanged or empty edits.",
+                        paths=sorted(patch_files.keys()),
+                        model_name=run.model_name,
+                        attempt=attempt_num,
+                        state="failed",
+                    )
                     break
                 patch_summary = repaired_summary
                 patch_files = repaired_files
@@ -206,6 +309,16 @@ class PatchWorkerService:
                     changed_files=patch_files,
                     base_files=base_files,
                     repo_snapshot=repo_snapshot,
+                )
+                repair_failed = any(c.get("outcome") == "failed" for c in check_evidence)
+                await tracer.emit(
+                    stage="sandbox",
+                    step_type="checks_result",
+                    title=f"Post-repair verification #{attempt_num}",
+                    detail=self._format_check_outcomes(check_evidence),
+                    paths=sorted(patch_files.keys()),
+                    attempt=attempt_num,
+                    state="failed" if repair_failed else "complete",
                 )
         changed_paths = sorted(patch_files.keys())
 
@@ -366,6 +479,17 @@ class PatchWorkerService:
             )
 
     @staticmethod
+    def _format_check_outcomes(check_evidence: list[dict[str, Any]]) -> str:
+        if not check_evidence:
+            return "No checks executed."
+        parts = [
+            f"{c.get('command_label', 'Check')}: {c.get('outcome', 'unknown')}"
+            for c in check_evidence
+            if isinstance(c, dict)
+        ]
+        return "; ".join(parts)[:1000]
+
+    @staticmethod
     def _format_failed_checks(check_evidence: list[dict[str, Any]]) -> str | None:
         failures = [
             f"- {c.get('command_label', 'Check')}: {str(c.get('summary', '')).strip()}"
@@ -412,13 +536,17 @@ class PatchWorkerService:
         for step in plan_content.get("steps", []):
             if isinstance(step, dict):
                 for p in step.get("affected_paths", []):
-                    if isinstance(p, str) and p not in seen:
-                        seen.add(p)
-                        ordered.append(p)
+                    if isinstance(p, str) and p.strip() and p.strip() not in seen:
+                        cleaned = p.strip()
+                        seen.add(cleaned)
+                        ordered.append(cleaned)
+        if ordered:
+            return ordered[:8]
         for ev in plan_content.get("evidence", []):
             if isinstance(ev, dict):
                 p = ev.get("path")
-                if isinstance(p, str) and p not in seen:
-                    seen.add(p)
-                    ordered.append(p)
-        return ordered[:4]
+                if isinstance(p, str) and p.strip() and p.strip() not in seen:
+                    cleaned = p.strip()
+                    seen.add(cleaned)
+                    ordered.append(cleaned)
+        return ordered[:8]

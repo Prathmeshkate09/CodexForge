@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from pathlib import PurePosixPath
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.core.github_client import is_path_redacted
 from app.domain.workflow import (
     ApprovalAction,
     ApprovalDecision,
@@ -153,6 +155,99 @@ class PlanStepRead(BaseModel):
     affected_paths: list[str] = Field(default_factory=list)
 
 
+def normalize_plan_relative_path(raw_path: str) -> str:
+    cleaned = raw_path.strip()
+    if not cleaned:
+        raise ValueError("File path cannot be blank.")
+    if "\\" in cleaned or cleaned.startswith("/"):
+        raise ValueError(f"Path '{cleaned}' must be a repository-relative POSIX path.")
+    parts = [part for part in cleaned.split("/") if part and part != "."]
+    if not parts or any(part == ".." for part in parts) or parts[0] == ".git":
+        raise ValueError(f"Path '{cleaned}' is not permitted.")
+    normalized = PurePosixPath(*parts).as_posix()
+    if len(normalized) > 255 or is_path_redacted(normalized):
+        raise ValueError(f"Path '{normalized}' is excluded by repository security policy.")
+    return normalized
+
+
+class PlanStepUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str | None = Field(default=None, max_length=64)
+    title: str = Field(min_length=2, max_length=200)
+    rationale: str = Field(min_length=2, max_length=2_000)
+    affected_paths: list[str] = Field(default_factory=list, max_length=12)
+
+    @field_validator("title", "rationale")
+    @classmethod
+    def strip_required_text(cls, value: str) -> str:
+        stripped = value.strip()
+        if len(stripped) < 2:
+            raise ValueError("Field must contain at least 2 characters.")
+        return stripped
+
+    @field_validator("affected_paths")
+    @classmethod
+    def validate_paths(cls, values: list[str]) -> list[str]:
+        normalized_paths: list[str] = []
+        seen: set[str] = set()
+        for raw in values:
+            if not raw.strip():
+                continue
+            normalized = normalize_plan_relative_path(raw)
+            if normalized not in seen:
+                seen.add(normalized)
+                normalized_paths.append(normalized)
+        return normalized_paths
+
+
+class PlanUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    summary: str = Field(min_length=5, max_length=2_000)
+    steps: list[PlanStepUpdate] = Field(min_length=1, max_length=20)
+    risk_notes: list[str] = Field(default_factory=list, max_length=20)
+    rollback_notes: list[str] = Field(default_factory=list, max_length=20)
+
+    @field_validator("summary")
+    @classmethod
+    def strip_summary(cls, value: str) -> str:
+        stripped = value.strip()
+        if len(stripped) < 5:
+            raise ValueError("Plan summary must contain at least 5 characters.")
+        return stripped
+
+    @field_validator("risk_notes", "rollback_notes")
+    @classmethod
+    def clean_note_list(cls, values: list[str]) -> list[str]:
+        return [item.strip()[:500] for item in values if item.strip()]
+
+    @model_validator(mode="after")
+    def limit_total_target_paths(self) -> PlanUpdateRequest:
+        unique_paths: set[str] = set()
+        for step in self.steps:
+            unique_paths.update(step.affected_paths)
+        if len(unique_paths) > 12:
+            raise ValueError("A plan can target at most 12 unique repository paths.")
+        return self
+
+
+class RunTraceEventRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    occurred_at: datetime
+    seq: int = 0
+    stage: Literal["plan", "patch", "sandbox"]
+    step_type: str
+    title: str
+    detail: str
+    paths: list[str] = Field(default_factory=list)
+    model_name: str | None = None
+    attempt: int | None = None
+    state: Literal["running", "complete", "failed"] = "complete"
+
+
 class EvidenceBackedPlanRead(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -198,6 +293,7 @@ class ExecutionRunRead(BaseModel):
     plan_approval: ApprovalGateRead
     pull_request_approval: ApprovalGateRead
     timeline: list[dict[str, object]] = Field(default_factory=list)
+    trace_events: list[RunTraceEventRead] = Field(default_factory=list)
     patch_summary: str | None = None
     changed_paths: list[str] = Field(default_factory=list)
     file_patches: list[FilePatchRead] = Field(default_factory=list)

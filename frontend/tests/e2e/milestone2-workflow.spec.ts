@@ -408,3 +408,157 @@ test("shows live sandbox execution banner and detailed sandbox lint/test evidenc
   await expect(page.getByText("Sandbox Pytest suite")).toBeVisible();
   await expect(page.getByText("4 passed in 0.14s")).toBeVisible();
 });
+
+test("displays model activity trace and saves edited plan before Gate 1 approval", async ({
+  page,
+}) => {
+  const baseRun = {
+    id: "run-trace-plan-1",
+    project_id: "proj-m2-1",
+    work_item: {
+      id: "wi-tp-1",
+      project_id: "proj-m2-1",
+      kind: "feature",
+      title: "Add formatter helper",
+      description: "Add format_order_summary helper in formatter.py.",
+      status: "plan_awaiting_approval",
+      current_run_id: "run-trace-plan-1",
+      created_at: "2026-12-08T10:00:00Z",
+    },
+    status: "plan_awaiting_approval",
+    model_name: "gemini-3-flash-preview",
+    repository_commit_sha: "f".repeat(40),
+    plan: {
+      summary: "Original summary.",
+      steps: [
+        {
+          id: "step-1",
+          title: "Update formatter",
+          rationale: "Add helper.",
+          affected_paths: ["src/orders/formatter.py"],
+        },
+      ],
+      evidence: [
+        {
+          path: "src/orders/formatter.py",
+          start_line: 1,
+          end_line: 10,
+          commit_sha: "f".repeat(40),
+          rationale: "Formatter module",
+        },
+      ],
+      risk_notes: ["Low risk"],
+      rollback_notes: ["Revert branch"],
+    },
+    plan_approval: { status: "pending" },
+    pull_request_approval: { status: "not_required" },
+    timeline: [],
+    trace_events: [
+      {
+        id: "trace-1",
+        occurred_at: "2026-12-08T10:00:02Z",
+        seq: 1,
+        stage: "plan",
+        step_type: "files_selected",
+        title: "Analyzed 1 file(s) from 6 repository files",
+        detail: "Selected top matching files using work item keywords.",
+        paths: ["src/orders/formatter.py"],
+        state: "complete",
+      },
+    ],
+    patch_summary: null,
+    changed_paths: [],
+    file_patches: [],
+    check_evidence: [],
+    pull_request: null,
+    created_at: "2026-12-08T10:00:00Z",
+    updated_at: "2026-12-08T10:00:03Z",
+  };
+
+  let currentRun = baseRun;
+
+  await page.route("**/api/v1/**", async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const pathname = url.pathname;
+
+    if (pathname === "/api/v1/runs/run-trace-plan-1" && request.method() === "GET") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(currentRun),
+      });
+      return;
+    }
+
+    if (pathname === "/api/v1/runs/run-trace-plan-1/plan" && request.method() === "PUT") {
+      const body = JSON.parse(request.postData() ?? "{}") as {
+        summary: string;
+        steps: Array<{
+          id?: string;
+          title: string;
+          rationale: string;
+          affected_paths: string[];
+        }>;
+        risk_notes: string[];
+        rollback_notes: string[];
+      };
+      currentRun = {
+        ...currentRun,
+        plan: {
+          ...currentRun.plan,
+          summary: body.summary,
+          steps: body.steps.map((step, idx) => ({
+            id: step.id ?? `step-${idx + 1}`,
+            title: step.title,
+            rationale: step.rationale,
+            affected_paths: step.affected_paths,
+          })),
+          risk_notes: body.risk_notes,
+          rollback_notes: body.rollback_notes,
+        },
+      };
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(currentRun),
+      });
+      return;
+    }
+
+    if (pathname === "/api/v1/runs/run-trace-plan-1/plan-approval" && request.method() === "POST") {
+      currentRun = {
+        ...currentRun,
+        status: "patch_ready",
+        plan_approval: { status: "approved", decided_at: "2026-12-08T10:01:00Z" },
+      };
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(currentRun),
+      });
+      return;
+    }
+
+    await route.fulfill({ status: 404, body: "Not mocked" });
+  });
+
+  await page.goto("/runs/run-trace-plan-1");
+
+  await expect(page.getByRole("heading", { name: "Model activity" })).toBeVisible();
+  await page.getByRole("button", { name: /Inspect steps \(1\)/ }).click();
+  await expect(page.getByText("Analyzed 1 file(s) from 6 repository files")).toBeVisible();
+
+  await page.getByRole("button", { name: "Edit plan" }).click();
+  await page.getByLabel("Plan summary").fill("Edited plan summary with test coverage.");
+  await page
+    .getByLabel("Target repository paths")
+    .fill("src/orders/formatter.py, tests/test_formatter.py");
+  await page.getByRole("button", { name: "Save plan changes" }).click();
+
+  await expect(page.getByText("Edited plan summary with test coverage.")).toBeVisible();
+  await expect(page.getByText("src/orders/formatter.py · tests/test_formatter.py")).toBeVisible();
+
+  await page.getByRole("button", { name: "Approve plan" }).click();
+  await expect(page.getByText("Approved", { exact: true })).toBeVisible();
+});

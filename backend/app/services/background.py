@@ -64,7 +64,7 @@ async def execute_planning_background(
                 )
                 return
 
-            worker = PlanningWorkerService(session, settings)
+            worker = PlanningWorkerService(session, settings, trace_database=database)
             await worker.execute_plan_run(
                 run_id,
                 actor_subject=actor_subject,
@@ -101,7 +101,11 @@ async def execute_patch_background(
                 or not existing.is_current
                 or existing.status is not RunStatus.SUCCEEDED
                 or existing.work_item.status
-                not in {WorkItemStatus.PLAN_AWAITING_APPROVAL, WorkItemStatus.FAILED}
+                not in {
+                    WorkItemStatus.PLAN_AWAITING_APPROVAL,
+                    WorkItemStatus.FAILED,
+                    WorkItemStatus.PATCH_READY,
+                }
             ):
                 logger.info(
                     "Skipping duplicate or non-eligible patch task for run %s",
@@ -109,7 +113,7 @@ async def execute_patch_background(
                 )
                 return
 
-            worker = PatchWorkerService(session, settings)
+            worker = PatchWorkerService(session, settings, trace_database=database)
             await worker.execute_patch_worker(
                 run_id,
                 actor_subject=actor_subject,

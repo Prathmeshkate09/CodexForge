@@ -619,20 +619,31 @@ class GitHubClient:
         url = f"https://api.github.com/repos/{owner}/{repo}/tarball/{commit_sha}"
         client = self._client or httpx.AsyncClient(timeout=30.0, trust_env=False)
         try:
-            resp = await client.get(url, headers=headers, follow_redirects=False)
-            if resp.status_code in {301, 302, 303, 307, 308}:
-                location = resp.headers.get("location", "")
-                parsed = urlsplit(location)
-                hostname = (parsed.hostname or "").lower()
-                if parsed.scheme != "https" or not (
-                    hostname == "codeload.github.com"
-                    or hostname.endswith(".githubusercontent.com")
-                    or hostname == "github.com"
-                ):
-                    raise ServiceUnavailableError(
-                        "GitHub returned an untrusted archive redirect location."
-                    )
-                resp = await client.get(location, follow_redirects=False)
+            resp: httpx.Response | None = None
+            for attempt in range(2):
+                try:
+                    resp = await client.get(url, headers=headers, follow_redirects=False)
+                    if resp.status_code in {301, 302, 303, 307, 308}:
+                        location = resp.headers.get("location", "")
+                        parsed = urlsplit(location)
+                        hostname = (parsed.hostname or "").lower()
+                        if parsed.scheme != "https" or not (
+                            hostname == "codeload.github.com"
+                            or hostname.endswith(".githubusercontent.com")
+                            or hostname == "github.com"
+                        ):
+                            raise ServiceUnavailableError(
+                                "GitHub returned an untrusted archive redirect location."
+                            )
+                        resp = await client.get(location, follow_redirects=False)
+                    break
+                except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    if attempt == 1:
+                        raise ServiceUnavailableError(
+                            f"GitHub archive download failed: {type(exc).__name__}"
+                        ) from exc
+            if resp is None:
+                raise ServiceUnavailableError("GitHub archive download did not produce a response.")
             if resp.status_code == 404:
                 raise NotFoundError(
                     f"Archive for {owner}/{repo}@{commit_sha[:8]} was not found on GitHub."

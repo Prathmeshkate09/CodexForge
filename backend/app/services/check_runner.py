@@ -208,6 +208,7 @@ class DockerSandboxCheckRunner:
         self._shared_secret = shared_secret
         self._timeout_seconds = timeout_seconds
         self._client = http_client
+        self._archive_cache: dict[tuple[int, str, str, str], bytes] = {}
 
     async def _invoke_profile(
         self,
@@ -277,23 +278,37 @@ class DockerSandboxCheckRunner:
 
         raw_archive: bytes | None = None
         if repo_snapshot is not None:
-            try:
-                raw_archive = await repo_snapshot.github_client.get_repository_archive(
-                    installation_id=repo_snapshot.installation_id,
-                    owner=repo_snapshot.owner,
-                    repo=repo_snapshot.repo,
-                    commit_sha=repo_snapshot.commit_sha,
-                )
-            except Exception as exc:
-                results.append(
-                    {
-                        "command_label": "Repository test suite (isolated sandbox)",
-                        "outcome": "failed",
-                        "summary": f"Failed to fetch pinned snapshot archive for sandbox: {exc}",
-                        "completed_at": now,
-                    }
-                )
-                return results
+            cache_key = (
+                repo_snapshot.installation_id,
+                repo_snapshot.owner,
+                repo_snapshot.repo,
+                repo_snapshot.commit_sha,
+            )
+            raw_archive = self._archive_cache.get(cache_key)
+            if raw_archive is None:
+                try:
+                    raw_archive = await repo_snapshot.github_client.get_repository_archive(
+                        installation_id=repo_snapshot.installation_id,
+                        owner=repo_snapshot.owner,
+                        repo=repo_snapshot.repo,
+                        commit_sha=repo_snapshot.commit_sha,
+                    )
+                    if len(self._archive_cache) >= 2:
+                        self._archive_cache.clear()
+                    self._archive_cache[cache_key] = raw_archive
+                except Exception as exc:
+                    reason = str(exc).strip() or type(exc).__name__
+                    results.append(
+                        {
+                            "command_label": "Repository test suite (isolated sandbox)",
+                            "outcome": "failed",
+                            "summary": (
+                                f"Failed to fetch pinned snapshot archive for sandbox: {reason}"
+                            ),
+                            "completed_at": now,
+                        }
+                    )
+                    return results
 
         archive_bytes, clean_paths = build_sanitized_workspace_tarball(
             raw_archive,

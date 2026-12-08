@@ -13,6 +13,7 @@ from app.core.config import Settings
 from app.core.errors import ConflictError
 from app.core.github_client import GitHubClient
 from app.core.security import safety_identifier
+from app.db.session import Database
 from app.domain.workflow import RunStage, RunStatus, WorkItemKind, WorkItemStatus
 from app.models.workflow import WorkItem
 from app.schemas.workflow import (
@@ -22,6 +23,7 @@ from app.schemas.workflow import (
     RepositoryEvidenceRead,
 )
 from app.services.openai_responses import StructuredJsonProvider, create_llm_provider
+from app.services.trace import RunTraceRecorder
 from app.services.workflow import WorkflowService
 
 logger = logging.getLogger(__name__)
@@ -70,11 +72,13 @@ class PlanningWorkerService:
         settings: Settings,
         github_client: GitHubClient | None = None,
         responses_provider: StructuredJsonProvider | None = None,
+        trace_database: Database | None = None,
     ) -> None:
         self._session = session
         self._settings = settings
         self._github_client = github_client or GitHubClient(settings)
         self._responses_provider = responses_provider
+        self._trace_database = trace_database
         self._workflow = WorkflowService(session)
 
     async def execute_plan_run(
@@ -91,8 +95,29 @@ class PlanningWorkerService:
             raise ConflictError("Only queued or running plan runs can be executed.")
 
         work_item = run.work_item
+        if run.status is RunStatus.SUCCEEDED and work_item.status in {
+            WorkItemStatus.PLAN_AWAITING_APPROVAL,
+            WorkItemStatus.REVIEW_READY,
+            WorkItemStatus.PR_AWAITING_APPROVAL,
+            WorkItemStatus.COMPLETE,
+        }:
+            return await self._workflow.get_execution_run(run.id, actor_subject=actor_subject)
+        if run.status is RunStatus.SUCCEEDED and work_item.status in {
+            WorkItemStatus.PLAN_AWAITING_APPROVAL,
+            WorkItemStatus.REVIEW_READY,
+            WorkItemStatus.PR_AWAITING_APPROVAL,
+            WorkItemStatus.COMPLETE,
+        }:
+            return await self._workflow.get_execution_run(run.id, actor_subject=actor_subject)
         project = work_item.repository
 
+        tracer = RunTraceRecorder(
+            run_id=run.id,
+            actor_subject=actor_subject,
+            correlation_id=correlation_id,
+            fallback_session=self._session,
+            database=self._trace_database,
+        )
         run.status = RunStatus.RUNNING
         await self._session.flush()
 
@@ -151,6 +176,18 @@ class PlanningWorkerService:
                 repo=repo,
             )
 
+        target_desc = (
+            f"PR #{work_item.target_pr_number} ({work_item.target_branch})"
+            if work_item.target_pr_number is not None
+            else work_item.target_branch or project.default_branch
+        )
+        await tracer.emit(
+            stage="plan",
+            step_type="snapshot_pinned",
+            title="Pinned repository snapshot",
+            detail=f"Resolved {full_name} ({target_desc}) at commit {pinned_commit_sha[:8]}.",
+        )
+
         # 2. Fetch failing CI logs (if any) so evidence selection prioritizes failing files
         ci_failure_context = ""
         if work_item.kind is WorkItemKind.FAILED_CI and work_item.failed_ci_url:
@@ -172,6 +209,17 @@ class PlanningWorkerService:
                     except Exception as exc:  # noqa: S110
                         logger.debug("Unable to fetch failed CI logs: %s", exc)
 
+        if ci_failure_context:
+            excerpt = " | ".join(
+                line.strip() for line in ci_failure_context.splitlines()[:3] if line.strip()
+            )
+            await tracer.emit(
+                stage="plan",
+                step_type="ci_logs_loaded",
+                title="Inspected failing CI logs",
+                detail=excerpt or "Loaded redacted GitHub Actions failure output.",
+            )
+
         # 3. Collect safe repository evidence and bounded snippets
         tree = await self._github_client.get_repository_tree(
             installation_id=installation_id,
@@ -188,8 +236,29 @@ class PlanningWorkerService:
             work_item=work_item,
             extra_query_text=ci_failure_context,
         )
+        blob_count = sum(1 for item in tree if item.get("type") == "blob")
+        await tracer.emit(
+            stage="plan",
+            step_type="files_selected",
+            title=f"Analyzed {len(evidence_items)} file(s) from {blob_count} repository files",
+            detail=(
+                "Selected top matching files using work item keywords"
+                + (" and CI failure output." if ci_failure_context else ".")
+            ),
+            paths=[item.path for item in evidence_items],
+        )
 
         # 3. Synthesize evidence-backed plan via shared OpenAIResponsesProvider (or fallback)
+        await tracer.emit(
+            stage="plan",
+            step_type="model_planning",
+            title="Synthesizing implementation plan",
+            detail=(
+                "Reading redacted evidence snippets to draft steps, target files, and risk notes."
+            ),
+            paths=[item.path for item in evidence_items],
+            state="running",
+        )
         plan, used_model_name, provider_response_id = await self._generate_plan(
             work_item=work_item,
             actor_subject=actor_subject,
@@ -197,6 +266,16 @@ class PlanningWorkerService:
             evidence_items=evidence_items,
             evidence_snippets=evidence_snippets,
             ci_failure_context=ci_failure_context,
+        )
+        planned_paths = [p for step in plan.steps for p in step.affected_paths]
+        await tracer.emit(
+            stage="plan",
+            step_type="plan_ready",
+            title=f"Drafted {len(plan.steps)}-step plan",
+            detail=plan.summary,
+            paths=planned_paths,
+            model_name=used_model_name,
+            state="complete",
         )
 
         # 4. Compute immutable canonical SHA-256 digest

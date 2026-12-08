@@ -3,6 +3,7 @@ import { Link, useParams } from "react-router-dom";
 
 import { AuthenticationGate } from "../features/auth/components/authentication-gate";
 import { useAuth } from "../features/auth/auth-context";
+import { ModelActivityCard } from "../features/runs/components/model-activity-card";
 import { PatchReviewCard } from "../features/runs/components/patch-review-card";
 import { PlanApprovalGate } from "../features/runs/components/plan-approval-gate";
 import { PullRequestGate } from "../features/runs/components/pull-request-gate";
@@ -269,7 +270,8 @@ export function RunDetailPage() {
 
       <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_22rem]">
         <div className="min-w-0 space-y-6">
-          <PlanApprovalGate run={run} />
+          <ModelActivityCard key={run.id} run={run} />
+          <PlanApprovalGate key={run.id} run={run} />
           <PatchReviewCard run={run} />
           <PullRequestGate run={run} />
         </div>

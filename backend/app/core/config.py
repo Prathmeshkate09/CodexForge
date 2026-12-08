@@ -118,7 +118,7 @@ class Settings(BaseSettings):
     redis_job_stream: str = "codexforge:jobs:stream"
     redis_job_group: str = "codexforge-workers"
     redis_job_dlq_stream: str = "codexforge:jobs:dlq"
-    job_claim_idle_ms: int = Field(default=120_000, ge=5_000, le=900_000)
+    job_claim_idle_ms: int = Field(default=600_000, ge=5_000, le=900_000)
     job_max_attempts: int = Field(default=3, ge=1, le=10)
     enable_worker_receiver: bool = False
     cloud_tasks_queue_path: str | None = None

@@ -323,3 +323,53 @@ async def test_patch_worker_auto_repairs_sandbox_check_failure_once(
     assert result.patch_summary == "Draft 2 (fixed import order)."
     assert result.check_evidence[0]["command_label"] == "Sandbox Ruff lint"
     assert result.check_evidence[0]["outcome"] == "passed"
+
+
+@pytest.mark.asyncio
+async def test_docker_sandbox_runner_caches_pinned_archive_across_repair_passes() -> None:
+    import io
+    import tarfile
+
+    from app.services.check_runner import RepoSnapshotContext
+
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w:gz") as tar:
+        data = b"[project]\nname='widgets'\n"
+        info = tarfile.TarInfo(name="widgets-abc/pyproject.toml")
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    sample_archive = tar_buf.getvalue()
+
+    mock_gh = AsyncMock()
+    mock_gh.get_repository_archive.return_value = sample_archive
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode())
+        return httpx.Response(
+            200,
+            json={"profile": payload["profile"], "exit_code": 0, "timed_out": False, "output": ""},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        runner = DockerSandboxCheckRunner(
+            sandbox_runner_url="http://sandbox-runner:8090",
+            http_client=client,
+        )
+        snapshot = RepoSnapshotContext(
+            github_client=mock_gh,
+            installation_id=42,
+            owner="acme",
+            repo="widgets",
+            commit_sha="a" * 40,
+        )
+        for _ in range(2):
+            checks = await runner.run_checks(
+                changed_files={
+                    "src/calc.py": "def add(a: int, b: int) -> int:\n    return a + b\n"
+                },
+                base_files={"src/calc.py": "def add(a: int, b: int) -> int:\n    return a - b\n"},
+                repo_snapshot=snapshot,
+            )
+            assert all(item["outcome"] == "passed" for item in checks)
+
+    assert mock_gh.get_repository_archive.await_count == 1

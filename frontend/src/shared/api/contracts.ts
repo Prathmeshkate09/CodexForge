@@ -71,6 +71,34 @@ export interface PlanStep {
   affected_paths: string[];
 }
 
+export interface PlanStepInput {
+  id?: string;
+  title: string;
+  rationale: string;
+  affected_paths: string[];
+}
+
+export interface PlanUpdateRequest {
+  summary: string;
+  steps: PlanStepInput[];
+  risk_notes: string[];
+  rollback_notes: string[];
+}
+
+export interface RunTraceEvent {
+  id: string;
+  occurred_at: string;
+  seq: number;
+  stage: "plan" | "patch" | "sandbox";
+  step_type: string;
+  title: string;
+  detail: string;
+  paths: string[];
+  model_name?: string | null;
+  attempt?: number | null;
+  state: "running" | "complete" | "failed";
+}
+
 export interface EvidenceBackedPlan {
   summary: string;
   steps: PlanStep[];
@@ -136,6 +164,7 @@ export interface ExecutionRun {
   plan_approval: ApprovalGate;
   pull_request_approval: ApprovalGate;
   timeline: TimelineEvent[];
+  trace_events?: RunTraceEvent[];
   patch_summary?: string | null;
   changed_paths: string[];
   file_patches?: FilePatch[];

@@ -9,11 +9,11 @@ from app.domain.workflow import WorkItemStatus
 from app.schemas.workflow import (
     ExecutionRunRead,
     PlanApprovalRequest,
+    PlanUpdateRequest,
     PullRequestApprovalRequest,
     PullRequestStatusRead,
     WorkItemSubmission,
 )
-from app.services.patch_worker import PatchWorkerService
 from app.services.planning_worker import PlanningWorkerService
 from app.services.queue import dispatch_run_job
 from app.services.workflow import WorkflowService
@@ -75,10 +75,35 @@ async def generate_patch_for_run(
     request: Request,
     session: SessionDep,
     principal: PrincipalDep,
+    background_tasks: BackgroundTasks,
 ) -> ExecutionRunRead:
-    worker = PatchWorkerService(session, get_app_settings(request))
-    result = await worker.execute_patch_worker(
+    result = await WorkflowService(session).queue_patch_generation(
         run_id,
+        actor_subject=principal.subject,
+        correlation_id=request.state.correlation_id,
+    )
+    await session.commit()
+    await dispatch_run_job(
+        request,
+        background_tasks,
+        job_type="patch",
+        run_id=run_id,
+        actor_subject=principal.subject,
+    )
+    return result
+
+
+@router.put("/{run_id}/plan", response_model=ExecutionRunRead)
+async def update_plan_for_run(
+    run_id: uuid.UUID,
+    payload: PlanUpdateRequest,
+    request: Request,
+    session: SessionDep,
+    principal: PrincipalDep,
+) -> ExecutionRunRead:
+    result = await WorkflowService(session).update_run_plan(
+        run_id,
+        payload,
         actor_subject=principal.subject,
         correlation_id=request.state.correlation_id,
     )
